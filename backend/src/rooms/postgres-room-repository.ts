@@ -555,6 +555,7 @@ interface RuntimeRecoveryRoomRow extends QueryResultRow {
 }
 
 interface RuntimeRecoveryLegacyMemberRow extends QueryResultRow {
+  room_id: string;
   room_code: RoomCode;
   player_id: PlayerId;
   disconnect_generation: string;
@@ -694,6 +695,27 @@ export class PostgresRoomRepository {
       }
       return operation(client);
     });
+  }
+
+  private async readInactiveRoomByCode<T extends QueryResultRow>(
+    client: PoolClient,
+    roomCode: RoomCode,
+  ): Promise<T | undefined> {
+    const result = await client.query<T>(
+      `SELECT id::text, room_code, game_mode, settings, max_players,
+              host_player_id::text, game_status, lifecycle_status,
+              created_at, updated_at, expires_at, version::text,
+              current_game_id,
+              (expires_at IS NOT NULL AND expires_at <= clock_timestamp())
+                AS expiry_passed
+       FROM public.rooms
+       WHERE room_code = $1
+         AND lifecycle_status IN ('closed', 'expired')
+       ORDER BY id
+       LIMIT 1`,
+      [roomCode],
+    );
+    return result.rows[0];
   }
 
   async listDueWaitingRoomExpirations(
@@ -986,7 +1008,7 @@ export class PostgresRoomRepository {
     const waitingRoomIds = waitingRooms.rows.map((room) => room.id);
 
     const overdueMembers = await this.pool.query<RuntimeRecoveryLegacyMemberRow>(
-      `SELECT r.room_code, rp.player_id::text,
+      `SELECT r.id::text AS room_id, r.room_code, rp.player_id::text,
               rp.disconnect_generation::text
        FROM public.rooms AS r
        JOIN public.room_players AS rp ON rp.room_id = r.id
@@ -1003,6 +1025,7 @@ export class PostgresRoomRepository {
         roomCode: member.room_code,
         playerId: member.player_id,
         expectedDisconnectGeneration: member.disconnect_generation,
+        expectedRoomId: member.room_id,
         now: input.now,
       });
       if (result.status === "removed" || result.status === "room_deleted") {
@@ -1018,7 +1041,7 @@ export class PostgresRoomRepository {
     }
 
     const legacyMembers = await this.pool.query<RuntimeRecoveryLegacyMemberRow>(
-      `SELECT r.room_code, rp.player_id::text,
+      `SELECT r.id::text AS room_id, r.room_code, rp.player_id::text,
               rp.disconnect_generation::text
        FROM public.rooms AS r
        JOIN public.room_players AS rp ON rp.room_id = r.id
@@ -1035,9 +1058,9 @@ export class PostgresRoomRepository {
           const roomResult = await client.query<RuntimeRecoveryRoomRow>(
             `SELECT id::text, room_code, lifecycle_status, game_status
              FROM public.rooms
-             WHERE room_code = $1
+             WHERE id = $1 AND room_code = $2
              FOR UPDATE`,
-            [member.room_code],
+            [member.room_id, member.room_code],
           );
           const room = roomResult.rows[0];
           if (
@@ -1099,6 +1122,7 @@ export class PostgresRoomRepository {
         roomCode: member.room_code,
         playerId: member.player_id,
         expectedDisconnectGeneration: member.disconnect_generation,
+        expectedRoomId: member.room_id,
         now: input.now,
       });
       if (result.status === "removed" || result.status === "room_deleted") {
@@ -1510,10 +1534,15 @@ export class PostgresRoomRepository {
                 game_status, lifecycle_status, current_game_id
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode.data],
       );
-      const room = roomResult.rows[0];
+      const room = roomResult.rows[0]
+        ?? await this.readInactiveRoomByCode<RoomSettingsUpdateRow>(
+          client,
+          roomCode.data,
+        );
       if (!room) {
         throw new RoomSettingsUpdateError(
           "ROOM_NOT_FOUND",
@@ -1709,10 +1738,15 @@ export class PostgresRoomRepository {
                 game_status, lifecycle_status, current_game_id, version::text
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode.data],
       );
-      const room = roomResult.rows[0];
+      const room = roomResult.rows[0]
+        ?? await this.readInactiveRoomByCode<RoomGameStatusTransitionRow>(
+          client,
+          roomCode.data,
+        );
       if (!room) {
         throw new RoomGameStatusTransitionError(
           "ROOM_NOT_FOUND",
@@ -1905,10 +1939,15 @@ export class PostgresRoomRepository {
                   AS expiry_passed
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode.data],
       );
-      const room = roomResult.rows[0];
+      const room = roomResult.rows[0]
+        ?? await this.readInactiveRoomByCode<JoinableRoomRow>(
+          client,
+          roomCode.data,
+        );
       if (!room) {
         throw new RoomJoinError("ROOM_NOT_FOUND", "Room was not found.");
       }
@@ -2030,6 +2069,7 @@ export class PostgresRoomRepository {
                 lifecycle_status, current_game_id, version::text
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode.data],
       );
@@ -2042,6 +2082,9 @@ export class PostgresRoomRepository {
         || (input.expectedVersion !== undefined && input.expectedVersion !== room.version)
       ) {
         throw new RoomLeaveError("STALE_VERSION", "Room version is stale.");
+      }
+      if (room.lifecycle_status !== "active") {
+        throw new RoomLeaveError("ROOM_NOT_FOUND", "Room was not found.");
       }
 
       const membershipResult = await client.query<{ player_id: PlayerId }>(
@@ -2227,10 +2270,15 @@ export class PostgresRoomRepository {
                 version::text
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode.data],
       );
-      const room = roomResult.rows[0];
+      const room = roomResult.rows[0]
+        ?? await this.readInactiveRoomByCode<RoomConnectionRow>(
+          client,
+          roomCode.data,
+        );
       if (!room) {
         throw new RoomConnectionError("ROOM_NOT_FOUND", "Room was not found.");
       }
@@ -2239,6 +2287,9 @@ export class PostgresRoomRepository {
         || (input.expectedVersion !== undefined && input.expectedVersion !== room.version)
       ) {
         throw new RoomConnectionError("STALE_VERSION", "Room version is stale.");
+      }
+      if (room.lifecycle_status !== "active") {
+        throw new RoomConnectionError("ROOM_NOT_ACTIVE", "Room is not active.");
       }
 
       const membershipResult = await client.query<MembershipConnectionStateRow>(
@@ -2375,10 +2426,15 @@ export class PostgresRoomRepository {
                 version::text
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode.data],
       );
-      const room = roomResult.rows[0];
+      const room = roomResult.rows[0]
+        ?? await this.readInactiveRoomByCode<ReconnectRoomRow>(
+          client,
+          roomCode.data,
+        );
       if (!room) {
         throw new RoomConnectionError("ROOM_NOT_FOUND", "Room was not found.");
       }
@@ -2562,23 +2618,31 @@ export class PostgresRoomRepository {
                 current_game_id, version::text, host_player_id::text
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode],
       );
-      const room = roomResult.rows[0];
+      const room = roomResult.rows[0]
+        ?? await this.readInactiveRoomByCode<DeferredMutationRoomRow>(
+          client,
+          roomCode,
+        );
       if (!room) {
         return { room: null };
       }
 
-      const [memberResult, countResult] = await Promise.all([
-        client.query<DeferredMutationMemberRow>(
-          `SELECT membership_status, connection_status,
+      const memberQuery = room.lifecycle_status === "active"
+        ? `SELECT membership_status, connection_status,
                   disconnect_generation::text, reconnect_deadline_at
            FROM public.room_players
            WHERE room_id = $1 AND player_id = $2
-           FOR UPDATE`,
-          [room.id, playerId],
-        ),
+           FOR UPDATE`
+        : `SELECT membership_status, connection_status,
+                  disconnect_generation::text, reconnect_deadline_at
+           FROM public.room_players
+           WHERE room_id = $1 AND player_id = $2`;
+      const [memberResult, countResult] = await Promise.all([
+        client.query<DeferredMutationMemberRow>(memberQuery, [room.id, playerId]),
         client.query<{ active_member_count: number }>(
           `SELECT count(*)::int AS active_member_count
            FROM public.room_players
@@ -2677,10 +2741,15 @@ export class PostgresRoomRepository {
                 current_game_id, version::text
          FROM public.rooms
          WHERE room_code = $1
+           AND lifecycle_status = 'active'
          FOR UPDATE`,
         [roomCode.data],
       );
-      const room = roomResult.rows[0];
+      const room = roomResult.rows[0]
+        ?? await this.readInactiveRoomByCode<TimeoutRoomRow>(
+          client,
+          roomCode.data,
+        );
       if (!room) {
         return {
           status: "stale",

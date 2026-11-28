@@ -20,7 +20,7 @@ import {
   acquireRoomRuntimeLease,
   createPostgresPool,
 } from "../db/postgres.js";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import {
   PostgresRoomRepository,
   type CreateRoomWithHostInput,
@@ -483,12 +483,13 @@ test("PostgresRoomRepository creates a room and host atomically", async (t) => {
 
     async function createFixture(
       settings: RoomSettings,
+      roomCode?: string,
     ): Promise<CreateRoomWithHostInput> {
       const suffix = String.fromCharCode(65 + roomSequence++);
       const input = createInput(
         randomUUID(),
         randomUUID(),
-        `S${suffix}AA`,
+        roomCode ?? `S${suffix}AA`,
         settings,
       );
       await repository.createRoomWithHost(input);
@@ -636,6 +637,81 @@ test("PostgresRoomRepository creates a room and host atomically", async (t) => {
       assert.equal(after.lifecycle_status, "active");
       assert.equal(after.host_player_id, fixture.hostPlayerId);
       assert.equal(after.boundary_radius, null);
+    });
+
+    await t.test("settings updates resolve an active room when its code is reused", async (st) => {
+      const historical = await createFixture(classicSettings());
+      st.after(() => cleanupRoom(pool, historical.roomId));
+      await pool.query(
+        `UPDATE public.rooms
+         SET lifecycle_status = 'closed', host_player_id = NULL
+         WHERE id = $1`,
+        [historical.roomId],
+      );
+      const active = await createFixture(classicSettings(), historical.roomCode);
+      st.after(() => cleanupRoom(pool, active.roomId));
+
+      const historicalBefore = await stateFor(historical.roomId);
+      const historicalMembersBefore = await pool.query(
+        `SELECT player_id::text, membership_status, connection_status,
+                reconnect_token_hash, removed_at
+         FROM public.room_players
+         WHERE room_id = $1
+         ORDER BY player_id`,
+        [historical.roomId],
+      );
+      const matchingRooms = await pool.query<{
+        id: string;
+        lifecycle_status: string;
+      }>(
+        `SELECT id::text, lifecycle_status
+         FROM public.rooms
+         WHERE room_code = $1
+         ORDER BY lifecycle_status, id`,
+        [historical.roomCode],
+      );
+      assert.deepEqual(
+        matchingRooms.rows.map((room) => room.lifecycle_status).sort(),
+        ["active", "closed"],
+      );
+
+      const result = await repository.updateWaitingRoomSettings({
+        roomCode: active.roomCode,
+        requestingPlayerId: active.hostPlayerId,
+        settings: classicSettings({ impostorCount: 2 }),
+        expectedRoomId: active.roomId,
+        expectedVersion: "1",
+      });
+      assert.equal(result.roomId, active.roomId);
+      assert.equal(result.version, "2");
+      assert.deepEqual((await stateFor(active.roomId)).settings, classicSettings({
+        impostorCount: 2,
+      }));
+
+      await assert.rejects(
+        repository.updateWaitingRoomSettings({
+          roomCode: active.roomCode,
+          requestingPlayerId: active.hostPlayerId,
+          settings: classicSettings({ impostorCount: 3 }),
+          expectedRoomId: historical.roomId,
+          expectedVersion: "1",
+        }),
+        (error: unknown) =>
+          error instanceof RoomSettingsUpdateError
+          && error.code === "STALE_VERSION",
+      );
+      assert.deepEqual(await stateFor(historical.roomId), historicalBefore);
+      assert.deepEqual(
+        (await pool.query(
+          `SELECT player_id::text, membership_status, connection_status,
+                  reconnect_token_hash, removed_at
+           FROM public.room_players
+           WHERE room_id = $1
+           ORDER BY player_id`,
+          [historical.roomId],
+        )).rows,
+        historicalMembersBefore.rows,
+      );
     });
 
     await t.test("settings updates reject stale room identity and version", async (st) => {
@@ -4230,13 +4306,15 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
       manhunt?: boolean;
       reconnectToken?: string;
       deadline?: Date;
+      roomCode?: string;
     } = {},
   ) => {
     const suffix = index.toString().padStart(12, "0");
     const roomId = `81000000-0000-4000-8000-${suffix}`;
     const hostPlayerId = `82000000-0000-4000-8000-${suffix}`;
     const targetPlayerId = `83000000-0000-4000-8000-${suffix}`;
-    const roomCode = `T${String.fromCharCode(65 + Math.floor(index / 676) % 26)}${String.fromCharCode(65 + Math.floor(index / 26) % 26)}${String.fromCharCode(65 + index % 26)}`;
+    const roomCode = options.roomCode
+      ?? `T${String.fromCharCode(65 + Math.floor(index / 676) % 26)}${String.fromCharCode(65 + Math.floor(index / 26) % 26)}${String.fromCharCode(65 + index % 26)}`;
     const settings = options.manhunt
       ? manhuntSettings({
         center: { latitude: 10, longitude: 20 },
@@ -4508,6 +4586,91 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
     });
   });
 
+  await t.test("timeout removal targets the active room when a closed room shares its code", async (st) => {
+    const roomCode = "TZZZ";
+    const historical = await seedRoom(
+      repository,
+      randomUUID(),
+      randomUUID(),
+      roomCode,
+      { gameMode: "impostor-classic", maxPlayers: 8, isPrivate: false },
+    );
+    createdRoomIds.push(historical.roomId);
+    await pool.query(
+      `UPDATE public.rooms
+       SET lifecycle_status = 'closed', host_player_id = NULL
+       WHERE id = $1`,
+      [historical.roomId],
+    );
+    const now = new Date(Date.now() + 1_000);
+    const active = await makeFixture(23, {
+      roomCode,
+      deadline: new Date(now.getTime() - 1_000),
+    });
+
+    const historicalBefore = await queryMemberState(
+      historical.roomId,
+      historical.hostPlayerId,
+    );
+    const historicalRoomBefore = await pool.query(
+      `SELECT lifecycle_status, game_status, host_player_id::text,
+              settings::text, version::text, updated_at
+       FROM public.rooms
+       WHERE id = $1`,
+      [historical.roomId],
+    );
+    const removed = await repository.removeDisconnectedPlayer({
+      roomCode: active.roomCode as RemoveDisconnectedPlayerInput["roomCode"],
+      playerId: active.playerId as RemoveDisconnectedPlayerInput["playerId"],
+      expectedDisconnectGeneration: "1",
+      expectedReconnectDeadlineAt: active.deadline,
+      expectedRoomId: active.roomId,
+      expectedVersion: "2",
+      now,
+    });
+    assert.equal(removed.status, "removed");
+    assert.equal(removed.roomId, active.roomId);
+    assert.deepEqual(await queryMemberState(active.roomId, active.playerId), {
+      version: 3,
+      host_player_id: active.hostPlayerId,
+      membership_status: "removed",
+      connection_status: "disconnected",
+      generation: "1",
+      hash_is_null: true,
+      deadline: null,
+      removed_at_is_set: true,
+    });
+
+    const staleIdentity = await repository.removeDisconnectedPlayer({
+      roomCode: active.roomCode as RemoveDisconnectedPlayerInput["roomCode"],
+      playerId: active.playerId as RemoveDisconnectedPlayerInput["playerId"],
+      expectedDisconnectGeneration: "1",
+      expectedRoomId: historical.roomId,
+      expectedVersion: "1",
+      now,
+    });
+    assert.deepEqual(staleIdentity, {
+      status: "stale",
+      roomCode,
+      playerId: active.playerId,
+      reason: "room_id_mismatch",
+    });
+    assert.deepEqual(
+      await queryMemberState(historical.roomId, historical.hostPlayerId),
+      historicalBefore,
+    );
+    assert.deepEqual(
+      (await pool.query(
+        `SELECT lifecycle_status, game_status, host_player_id::text,
+                settings::text, version::text, updated_at
+         FROM public.rooms
+         WHERE id = $1`,
+        [historical.roomId],
+      )).rows,
+      historicalRoomBefore.rows,
+    );
+  });
+
   await t.test("timeout removal rejects stale room versions and deadlines without mutation", async () => {
     const now = new Date(Date.now() + 1_000);
     const fixture = await makeFixture(22, {
@@ -4547,6 +4710,246 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
     assert.equal((await queryMemberState(fixture.roomId, fixture.playerId))?.version, 2);
   });
 
+  await t.test("does not leave a historical room after waiting through room-code reuse", async () => {
+    const roomCode = `L${randomUUID()
+      .replace(/-/g, "")
+      .slice(0, 3)
+      .split("")
+      .map((character) =>
+        String.fromCharCode(65 + (Number.parseInt(character, 16) % 26)),
+      )
+      .join("")}`;
+    const settings = settingsForGameMode("impostor-classic");
+    const oldRoom = await seedRoom(
+      repository,
+      randomUUID(),
+      randomUUID(),
+      roomCode,
+      settings,
+    );
+    const replacement = createInput(
+      randomUUID(),
+      randomUUID(),
+      roomCode,
+      settings,
+    );
+    createdRoomIds.push(oldRoom.roomId, replacement.roomId);
+
+    const operationPool = createTestPool(1);
+    const operationRepository = createTestRepository(
+      operationPool,
+      suiteLease.fencingEpoch,
+    );
+    let blocker: PoolClient | undefined;
+    let blockerTransactionOpen = false;
+    let leaveOutcome:
+      | Promise<
+          | { status: "fulfilled"; value: Awaited<ReturnType<typeof operationRepository.leaveRoom>> }
+          | { status: "rejected"; reason: unknown }
+        >
+      | undefined;
+    let operationPid: number | undefined;
+    const waitUntilLocked = async (pid: number) => {
+      for (let attempt = 0; attempt < 300; attempt += 1) {
+        const activity = await pool.query<{
+          wait_event_type: string | null;
+          query: string;
+        }>(
+          `SELECT wait_event_type, query
+           FROM pg_stat_activity
+           WHERE pid = $1`,
+          [pid],
+        );
+        if (
+          activity.rows[0]?.wait_event_type === "Lock"
+          && activity.rows[0].query.includes("lifecycle_status = 'active'")
+        ) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.fail("Leave operation did not reach the active-room row-lock wait.");
+    };
+
+    try {
+      const operationPidResult = await operationPool.query<{ pid: number }>(
+        "SELECT pg_backend_pid() AS pid",
+      );
+      operationPid = operationPidResult.rows[0]?.pid;
+      assert.ok(operationPid);
+      blocker = await pool.connect();
+      await blocker.query("BEGIN");
+      blockerTransactionOpen = true;
+      await blocker.query(
+        "SELECT id FROM public.rooms WHERE id = $1 FOR UPDATE",
+        [oldRoom.roomId],
+      );
+
+      const leavePromise = operationRepository.leaveRoom({
+        roomCode: oldRoom.roomCode,
+        playerId: oldRoom.hostPlayerId,
+        expectedRoomId: oldRoom.roomId,
+        expectedVersion: "1",
+      });
+      leaveOutcome = leavePromise.then(
+        (value) => ({ status: "fulfilled" as const, value }),
+        (reason: unknown) => ({ status: "rejected" as const, reason }),
+      );
+      await waitUntilLocked(operationPid);
+
+      await blocker.query(
+        `UPDATE public.rooms
+         SET lifecycle_status = 'closed',
+             host_player_id = NULL,
+             version = version + 1,
+             updated_at = clock_timestamp()
+         WHERE id = $1`,
+        [oldRoom.roomId],
+      );
+      await blocker.query(
+        `INSERT INTO public.rooms (
+           id, room_code, game_mode, settings, max_players, host_player_id
+         ) VALUES ($1, $2, $3, $4::jsonb, $5, $6)`,
+        [
+          replacement.roomId,
+          replacement.roomCode,
+          replacement.gameMode,
+          JSON.stringify(replacement.settings),
+          replacement.maxPlayers,
+          replacement.hostPlayerId,
+        ],
+      );
+      await blocker.query(
+        `INSERT INTO public.room_players (
+           player_id, room_id, nickname, connection_status, membership_status,
+           reconnect_token_hash
+         ) VALUES ($1, $2, $3, 'connected', 'active', $4)`,
+        [
+          replacement.hostPlayerId,
+          replacement.roomId,
+          replacement.hostNickname,
+          replacement.reconnectTokenHash,
+        ],
+      );
+      await blocker.query("COMMIT");
+      blockerTransactionOpen = false;
+
+      const outcome = await leaveOutcome;
+      assert.equal(outcome.status, "rejected");
+      if (outcome.status !== "rejected") {
+        assert.fail("Leave operation should not use the historical room.");
+      }
+      assert.ok(outcome.reason instanceof RoomLeaveError);
+      assert.equal(outcome.reason.code, "ROOM_NOT_FOUND");
+
+      const roomRows = await pool.query<{
+        id: string;
+        lifecycle_status: string;
+        host_player_id: string | null;
+        version: string;
+        settings: RoomSettings;
+      }>(
+        `SELECT id::text, lifecycle_status, host_player_id::text,
+                version::text, settings
+         FROM public.rooms
+         WHERE id = ANY($1::uuid[])
+         ORDER BY id`,
+        [[oldRoom.roomId, replacement.roomId]],
+      );
+      const oldRoomAfterWait = roomRows.rows.find((room) => room.id === oldRoom.roomId);
+      const replacementAfterWait = roomRows.rows.find(
+        (room) => room.id === replacement.roomId,
+      );
+      assert.deepEqual(oldRoomAfterWait, {
+        id: oldRoom.roomId,
+        lifecycle_status: "closed",
+        host_player_id: null,
+        version: "2",
+        settings,
+      });
+      assert.deepEqual(replacementAfterWait, {
+        id: replacement.roomId,
+        lifecycle_status: "active",
+        host_player_id: replacement.hostPlayerId,
+        version: "1",
+        settings,
+      });
+
+      const membershipRows = await pool.query<{
+        room_id: string;
+        player_id: string;
+        membership_status: string;
+        connection_status: string;
+      }>(
+        `SELECT room_id::text, player_id::text,
+                membership_status, connection_status
+         FROM public.room_players
+         WHERE room_id = ANY($1::uuid[])
+         ORDER BY room_id, player_id`,
+        [[oldRoom.roomId, replacement.roomId]],
+      );
+      assert.equal(membershipRows.rowCount, 2);
+      assert.deepEqual(
+        membershipRows.rows.find((member) => member.room_id === oldRoom.roomId),
+        {
+          room_id: oldRoom.roomId,
+          player_id: oldRoom.hostPlayerId,
+          membership_status: "active",
+          connection_status: "connected",
+        },
+      );
+      assert.deepEqual(
+        membershipRows.rows.find(
+          (member) => member.room_id === replacement.roomId,
+        ),
+        {
+          room_id: replacement.roomId,
+          player_id: replacement.hostPlayerId,
+          membership_status: "active",
+          connection_status: "connected",
+        },
+      );
+
+      const freshLeave = await operationRepository.leaveRoom({
+        roomCode: replacement.roomCode,
+        playerId: replacement.hostPlayerId,
+        expectedRoomId: replacement.roomId,
+        expectedVersion: "1",
+      });
+      assert.equal(freshLeave.roomId, replacement.roomId);
+      assert.equal(freshLeave.deleted, true);
+      const oldRoomStillPresent = await pool.query<{ lifecycle_status: string }>(
+        "SELECT lifecycle_status FROM public.rooms WHERE id = $1",
+        [oldRoom.roomId],
+      );
+      assert.deepEqual(oldRoomStillPresent.rows, [{ lifecycle_status: "closed" }]);
+      assert.deepEqual(
+        await queryMemberState(oldRoom.roomId, oldRoom.hostPlayerId),
+        {
+          version: 2,
+          host_player_id: null,
+          membership_status: "active",
+          connection_status: "connected",
+          generation: "0",
+          hash_is_null: false,
+          deadline: null,
+          removed_at_is_set: false,
+        },
+      );
+    } finally {
+      if (blocker) {
+        if (blockerTransactionOpen) {
+          await blocker.query("ROLLBACK");
+        }
+        blocker.release();
+      }
+      if (leaveOutcome) {
+        await Promise.allSettled([leaveOutcome]);
+      }
+      await operationPool.end();
+    }
+  });
+
   for (const roomId of createdRoomIds) {
     await cleanupRoom(pool, roomId);
   }
@@ -4580,11 +4983,12 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
       index: number,
       gameStatus: "waiting" | "starting" | "in_progress" | "finished" = "waiting",
       manhunt = false,
+      roomCodeOverride?: string,
     ) => {
       const suffix = index.toString().padStart(12, "0");
       const roomId = `91000000-0000-4000-8000-${suffix}`;
       const hostPlayerId = `92000000-0000-4000-8000-${suffix}`;
-      const roomCode = encodeRoomCode(index);
+      const roomCode = roomCodeOverride ?? encodeRoomCode(index);
       const settings = manhunt
         ? manhuntSettings({
           center: { latitude: 10, longitude: 20 },
@@ -4768,8 +5172,32 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
     });
 
     await t.test("removes legacy disconnected members without granting grace", async (st) => {
-      const fixture = await makeFixture(4);
+      const historical = await makeFixture(40);
+      await pool.query(
+        `UPDATE public.rooms
+         SET lifecycle_status = 'closed', host_player_id = NULL
+         WHERE id = $1`,
+        [historical.roomId],
+      );
+      const fixture = await makeFixture(
+        41,
+        "waiting",
+        false,
+        historical.roomCode,
+      );
       const legacyPlayerId = "93000000-0000-4000-8000-000000000004";
+      const historicalBefore = await pool.query(
+        `SELECT r.lifecycle_status, r.game_status, r.host_player_id::text,
+                r.version::text, rp.player_id::text, rp.membership_status,
+                rp.connection_status, rp.reconnect_token_hash,
+                rp.reconnect_deadline_at, rp.disconnect_generation::text,
+                rp.removed_at
+         FROM public.rooms AS r
+         JOIN public.room_players AS rp ON rp.room_id = r.id
+         WHERE r.id = $1
+         ORDER BY rp.player_id`,
+        [historical.roomId],
+      );
       await addActiveMember(
         pool,
         fixture.roomId,
@@ -4835,6 +5263,21 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
       assert.equal(state.rows[0]?.reconnect_token_hash, null);
       assert.equal(state.rows[0]?.reconnect_deadline_at, null);
       assert.equal(state.rows[0]?.disconnect_generation, "1");
+      assert.deepEqual(
+        (await pool.query(
+          `SELECT r.lifecycle_status, r.game_status, r.host_player_id::text,
+                  r.version::text, rp.player_id::text, rp.membership_status,
+                  rp.connection_status, rp.reconnect_token_hash,
+                  rp.reconnect_deadline_at, rp.disconnect_generation::text,
+                  rp.removed_at
+           FROM public.rooms AS r
+           JOIN public.room_players AS rp ON rp.room_id = r.id
+           WHERE r.id = $1
+           ORDER BY rp.player_id`,
+          [historical.roomId],
+        )).rows,
+        historicalBefore.rows,
+      );
     });
 
     await t.test("closes starting, in-progress, and finished rooms without claiming completion", async () => {
