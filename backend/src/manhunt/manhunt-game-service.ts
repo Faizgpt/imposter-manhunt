@@ -87,6 +87,8 @@ import { AppError } from "../utils/app-error.js";
 import type { GameRuntime, GameTimer } from "../games/imposter/classic-game-service.js";
 import type { LateGameExposureDurations } from "../config/env.js";
 
+const MANHUNT_FREEZE_MAX_ACCURACY_METERS = 2;
+
 interface PrivateLocation {
   coordinates: Coordinates;
   accuracyMeters?: number;
@@ -734,6 +736,7 @@ export class ManhuntGameService {
       this.events.teamAssignment(roomCode, assignment.playerId, {
         sessionId: session.id,
         ...assignment,
+        freezeAvailable: this.isFreezeAvailableFor(assignment.team),
       });
     }
     this.events.countdownUpdated(roomCode, this.createCountdownPayload(game));
@@ -796,6 +799,9 @@ export class ManhuntGameService {
           "The runner must be connected to update their location.",
         );
       }
+    }
+    if (isActiveGame) {
+      this.reconcileFreezeRound(game);
     }
     if (
       isActiveGame &&
@@ -867,6 +873,7 @@ export class ManhuntGameService {
         "Freeze is disabled until an approved range is configured.",
       );
     }
+    this.reconcileFreezeRound(game);
     if (game.usedFreezeRequestIds.has(requestId)) {
       throw new AppError(
         "GAME_NOT_READY",
@@ -889,7 +896,7 @@ export class ManhuntGameService {
       )
       .map(([playerId]) => [
         playerId,
-        this.getAccurateFreshLocation(game, playerId),
+        this.getFreezeAccurateFreshLocation(game, playerId),
       ] as const)
       .filter(
         (entry): entry is readonly [PlayerId, PrivateLocation] =>
@@ -911,7 +918,7 @@ export class ManhuntGameService {
       ) {
         continue;
       }
-      const location = this.getAccurateFreshLocation(game, playerId);
+      const location = this.getFreezeAccurateFreshLocation(game, playerId);
       if (
         !location ||
         !hunterLocations.some(
@@ -930,7 +937,6 @@ export class ManhuntGameService {
       return;
     }
 
-    game.usedFreezeRequestIds.add(requestId);
     const warningEndsAtMs =
       this.runtime.now().getTime() +
       MANHUNT_FREEZE_WARNING_SECONDS * 1_000;
@@ -943,6 +949,17 @@ export class ManhuntGameService {
       warningEndsAtMs,
     };
     game.freezeRound = round;
+    try {
+      round.timer = this.scheduleTrackedTimer(
+        game,
+        () => this.beginFreeze(game, round),
+        MANHUNT_FREEZE_WARNING_SECONDS * 1_000,
+      );
+    } catch (error) {
+      this.clearFreezeRound(game, false);
+      throw error;
+    }
+    game.usedFreezeRequestIds.add(requestId);
     for (const playerId of playerIds) {
       this.events.freezeWarning(roomCode, playerId, {
         roomCode,
@@ -953,11 +970,6 @@ export class ManhuntGameService {
         warningEndsAt: new Date(warningEndsAtMs).toISOString(),
       });
     }
-    round.timer = this.scheduleTrackedTimer(
-      game,
-      () => this.beginFreeze(game, round),
-      MANHUNT_FREEZE_WARNING_SECONDS * 1_000,
-    );
   }
 
   activateFootsteps(
@@ -1285,6 +1297,15 @@ export class ManhuntGameService {
     this.emitFreezeDecoyState(game);
   }
 
+  private isFreezeAvailableFor(team: ManhuntTeamAssignment["team"]): boolean {
+    return (
+      team === "hunter" &&
+      this.freezeRangeMeters !== undefined &&
+      Number.isFinite(this.freezeRangeMeters) &&
+      this.freezeRangeMeters > 0
+    );
+  }
+
   getResumeSnapshot(roomCode: RoomCode, playerId: PlayerId):
     | {
         started: import("@impostor/api").GameStartedPayload;
@@ -1312,6 +1333,8 @@ export class ManhuntGameService {
     if (!game || !game.teams.has(playerId)) {
       return undefined;
     }
+    const team = game.teams.get(playerId)!;
+    this.reconcileFreezeRound(game);
     const state = game.session.state;
     const missionAssignment = this.getMissionAssignmentPayload(
       game,
@@ -1372,7 +1395,8 @@ export class ManhuntGameService {
       teamAssignment: {
         sessionId: game.session.id,
         playerId,
-        team: game.teams.get(playerId)!,
+        team,
+        freezeAvailable: this.isFreezeAvailableFor(team),
       },
       ...(missionAssignment ? { missionAssignment } : {}),
       ...(missionReveal ? { missionReveal } : {}),
@@ -1856,6 +1880,7 @@ export class ManhuntGameService {
     this.pendingReadyPlayerIds.delete(roomCode);
     const game = this.currentGames.get(roomCode);
     if (game) {
+      this.clearFreezeRound(game, false);
       const scheduledTimers = this.scheduledGameTimers.get(game.session.id);
       if (scheduledTimers) {
         for (const timer of scheduledTimers) {
@@ -1874,7 +1899,6 @@ export class ManhuntGameService {
       game.zoneShrinkTimer?.cancel();
       this.clearLateGameExposure(game);
       this.clearMissionTimers(game);
-      this.clearFreezeRound(game, false);
       this.clearFootsteps(game);
       this.clearSmokeBombs(game);
       this.clearGhosts(game);
@@ -2132,9 +2156,16 @@ export class ManhuntGameService {
     if (this.rooms.isGameplaySuspended(game.roomCode, game.session.id)) {
       return { cancel: () => undefined };
     }
+    const timers = this.scheduledGameTimers.get(game.session.id) ?? new Set();
     let timer: GameTimer;
     timer = this.runtime.schedule(() => {
-      this.scheduledGameTimers.get(game.session.id)?.delete(timer);
+      timers.delete(timer);
+      if (
+        timers.size === 0 &&
+        this.scheduledGameTimers.get(game.session.id) === timers
+      ) {
+        this.scheduledGameTimers.delete(game.session.id);
+      }
       if (
         this.currentGames.get(game.roomCode) !== game
         || this.rooms.isGameplaySuspended(game.roomCode, game.session.id)
@@ -2143,7 +2174,6 @@ export class ManhuntGameService {
       }
       callback();
     }, delayMs);
-    const timers = this.scheduledGameTimers.get(game.session.id) ?? new Set();
     timers.add(timer);
     this.scheduledGameTimers.set(game.session.id, timers);
     return timer;
@@ -3909,6 +3939,20 @@ export class ManhuntGameService {
       : undefined;
   }
 
+  private getFreezeAccurateFreshLocation(
+    game: ManhuntRecord,
+    playerId: PlayerId,
+  ): PrivateLocation | undefined {
+    const location = this.getFreshLocation(game, playerId);
+    const accuracyMeters = location?.accuracyMeters;
+    return accuracyMeters !== undefined &&
+      Number.isFinite(accuracyMeters) &&
+      accuracyMeters > 0 &&
+      accuracyMeters <= MANHUNT_FREEZE_MAX_ACCURACY_METERS
+      ? location
+      : undefined;
+  }
+
   private createFootstepsStatePayload(
     game: ManhuntRecord,
     playerId: PlayerId,
@@ -4542,7 +4586,7 @@ export class ManhuntGameService {
       }
     }
     if (round.playerIds.size === 0) {
-      game.freezeRound = undefined;
+      this.clearFreezeRound(game, false);
       return;
     }
 
@@ -4550,6 +4594,32 @@ export class ManhuntGameService {
     round.frozenAtMs = this.runtime.now().getTime();
     round.frozenUntilMs =
       round.frozenAtMs + MANHUNT_FREEZE_DURATION_SECONDS * 1_000;
+    let expiryTimer: GameTimer;
+    try {
+      expiryTimer = this.scheduleTrackedTimer(
+        game,
+        () => this.endFreeze(game, round),
+        MANHUNT_FREEZE_DURATION_SECONDS * 1_000,
+      );
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "manhunt_freeze_expiry_timer_scheduling_failed",
+          roomCode: game.roomCode,
+          gameId: game.session.id,
+          requestId: round.requestId,
+          error: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+      this.clearFreezeRound(game, true);
+      return;
+    }
+    if (game.freezeRound !== round || round.phase !== "frozen") {
+      this.cancelFreezeTimer(game, round, expiryTimer);
+      return;
+    }
+    round.timer = expiryTimer;
     for (const playerId of round.playerIds) {
       this.events.playerFrozen(game.roomCode, playerId, {
         roomCode: game.roomCode,
@@ -4560,11 +4630,6 @@ export class ManhuntGameService {
         frozenUntil: new Date(round.frozenUntilMs).toISOString(),
       });
     }
-    round.timer = this.scheduleTrackedTimer(
-      game,
-      () => this.endFreeze(game, round),
-      MANHUNT_FREEZE_DURATION_SECONDS * 1_000,
-    );
   }
 
   private endFreeze(game: ManhuntRecord, round: ManhuntFreezeRound): void {
@@ -4575,7 +4640,6 @@ export class ManhuntGameService {
     ) {
       return;
     }
-    round.timer = undefined;
     this.clearFreezeRound(game, true);
   }
 
@@ -4588,12 +4652,11 @@ export class ManhuntGameService {
     if (!round?.playerIds.delete(playerId)) {
       return;
     }
+    if (round.playerIds.size === 0) {
+      this.clearFreezeRound(game, false);
+    }
     if (notify) {
       this.emitFreezeEnded(game, round, playerId);
-    }
-    if (round.playerIds.size === 0) {
-      round.timer?.cancel();
-      game.freezeRound = undefined;
     }
   }
 
@@ -4602,15 +4665,77 @@ export class ManhuntGameService {
     if (!round) {
       return;
     }
-    round.timer?.cancel();
-    round.timer = undefined;
     game.freezeRound = undefined;
+    const playerIds = notify ? [...round.playerIds] : [];
+    round.playerIds.clear();
+    this.cancelFreezeTimer(game, round);
     if (notify) {
-      for (const playerId of round.playerIds) {
-        this.emitFreezeEnded(game, round, playerId);
+      for (const playerId of playerIds) {
+        try {
+          this.emitFreezeEnded(game, round, playerId);
+        } catch (error) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              event: "manhunt_freeze_end_notification_failed",
+              roomCode: game.roomCode,
+              gameId: game.session.id,
+              requestId: round.requestId,
+              playerId,
+              error: error instanceof Error ? error.message : "unknown",
+            }),
+          );
+        }
       }
     }
-    round.playerIds.clear();
+  }
+
+  private cancelFreezeTimer(
+    game: ManhuntRecord,
+    round: ManhuntFreezeRound,
+    timer = round.timer,
+  ): void {
+    round.timer = undefined;
+    if (!timer) {
+      return;
+    }
+    const timers = this.scheduledGameTimers.get(game.session.id);
+    timers?.delete(timer);
+    if (timers?.size === 0) {
+      this.scheduledGameTimers.delete(game.session.id);
+    }
+    try {
+      timer.cancel();
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "manhunt_freeze_timer_cancellation_failed",
+          roomCode: game.roomCode,
+          gameId: game.session.id,
+          requestId: round.requestId,
+          error: error instanceof Error ? error.message : "unknown",
+        }),
+      );
+    }
+  }
+
+  private reconcileFreezeRound(game: ManhuntRecord): void {
+    const round = game.freezeRound;
+    if (!round) {
+      return;
+    }
+    const nowMs = this.runtime.now().getTime();
+    if (round.phase === "warning" && nowMs >= round.warningEndsAtMs) {
+      this.cancelFreezeTimer(game, round);
+      this.beginFreeze(game, round);
+    } else if (
+      round.phase === "frozen" &&
+      round.frozenUntilMs !== undefined &&
+      nowMs >= round.frozenUntilMs
+    ) {
+      this.endFreeze(game, round);
+    }
   }
 
   private emitFreezeEnded(

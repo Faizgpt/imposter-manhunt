@@ -180,6 +180,14 @@ export function registerManhuntGameEventListeners(
   };
 
   const teamAssigned = (payload: ManhuntTeamAssignmentPayload) => {
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+    const hasFreezeAvailability = Object.prototype.hasOwnProperty.call(
+      payload,
+      "freezeAvailable",
+    );
+    const freezeAvailable = payload.freezeAvailable === true;
     const playerId = dependencies.getPlayerId();
     const room = dependencies.getRoom();
     const game = useManhuntGameStore.getState();
@@ -188,7 +196,12 @@ export function registerManhuntGameEventListeners(
       playerId !== payload.playerId ||
       !room ||
       !game.session ||
-      game.session.roomCode !== room.code
+      game.session.id !== payload.sessionId ||
+      game.session.roomCode !== room.code ||
+      (payload.team !== "hunter" && payload.team !== "runner") ||
+      (hasFreezeAvailability &&
+        typeof payload.freezeAvailable !== "boolean") ||
+      (payload.team !== "hunter" && freezeAvailable)
     ) {
       return;
     }
@@ -211,10 +224,12 @@ export function registerManhuntGameEventListeners(
         );
       }
     }
-    if (game.session.id !== payload.sessionId) {
-      return;
-    }
-    game.setOwnTeam(payload.sessionId, payload.playerId, payload.team);
+    game.setOwnTeam(
+      payload.sessionId,
+      payload.playerId,
+      payload.team,
+      freezeAvailable,
+    );
     if (game.gameState?.phase === "countdown") {
       dependencies.router.replace(getManhuntRoleRoute(payload.team));
     } else if (

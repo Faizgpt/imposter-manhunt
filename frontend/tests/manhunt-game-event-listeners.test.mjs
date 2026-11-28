@@ -40,7 +40,7 @@ class FakeSocket {
   }
 }
 
-function createSession() {
+function createSession(overrides = {}) {
   return {
     id: sessionId,
     roomCode,
@@ -56,6 +56,7 @@ function createSession() {
       runnerHeadStartEndsAt,
       countdownEndsAt: hunterReleaseAt,
     },
+    ...overrides,
   };
 }
 
@@ -85,6 +86,7 @@ function activateGame(socket, team = "runner") {
     sessionId,
     playerId,
     team,
+    freezeAvailable: false,
   });
   socket.emit(GAME_EVENTS.STATE_UPDATE, {
     sessionId,
@@ -274,6 +276,7 @@ test("fake Socket.IO listener handles countdown before private team assignment",
     sessionId,
     playerId: "another-player",
     team: "hunter",
+    freezeAvailable: false,
   });
   assert.equal(useManhuntGameStore.getState().ownTeam, null);
 
@@ -281,13 +284,140 @@ test("fake Socket.IO listener handles countdown before private team assignment",
     sessionId,
     playerId,
     team: "runner",
+    freezeAvailable: false,
   });
   assert.equal(useManhuntGameStore.getState().ownTeam, "runner");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, false);
   assert.equal(routes.at(-1), "/manhunt/map");
   assertOriginalDeadlines();
 
   unsubscribe();
   useManhuntGameStore.getState().reset();
+  useRoomStore.getState().clearSession();
+});
+
+test("Freeze availability rejects stale assignments and restores on reconnect", () => {
+  const { socket, unsubscribe } = setupListeners();
+  startCountdown(socket);
+  const nextSessionId = "freeze-session-next";
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, false);
+
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: true,
+  });
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: false,
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, false);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: true,
+  });
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: "true",
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "runner",
+    freezeAvailable: true,
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "observer",
+    freezeAvailable: true,
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: undefined,
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+
+  const nextSession = createSession({ id: nextSessionId });
+  socket.emit(GAME_EVENTS.GAME_STARTED, { session: nextSession });
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, false);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: true,
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, null);
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, false);
+
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId: nextSessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: true,
+  });
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+
+  const currentRoom = useRoomStore.getState().room;
+  assert.ok(currentRoom);
+  useRoomStore
+    .getState()
+    .setSession({ ...currentRoom, code: "other-room" }, playerId);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId: nextSessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: false,
+  });
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+  useRoomStore.getState().setSession(currentRoom, playerId);
+
+  socket.emit(GAME_EVENTS.GAME_STARTED, { session: nextSession });
+  assert.equal(useManhuntGameStore.getState().ownTeam, null);
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId: nextSessionId,
+    playerId,
+    team: "hunter",
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, false);
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId: nextSessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: true,
+  });
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, true);
+
+  useManhuntGameStore.getState().reset();
+  assert.equal(useManhuntGameStore.getState().freezeAvailable, false);
+  unsubscribe();
   useRoomStore.getState().clearSession();
 });
 
@@ -298,6 +428,7 @@ test("fake Socket.IO listener handles private team assignment first and reconnec
     sessionId,
     playerId,
     team: "hunter",
+    freezeAvailable: false,
   });
   assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
   assert.equal(routes.at(-1), "/manhunt/countdown");
@@ -313,6 +444,7 @@ test("fake Socket.IO listener handles private team assignment first and reconnec
     sessionId,
     playerId,
     team: "hunter",
+    freezeAvailable: false,
   });
   socket.emit(MANHUNT_EVENTS.COUNTDOWN, createCountdown());
 
@@ -610,6 +742,15 @@ test("Ghost state is private to the Hider and cannot extend its deadline or uses
     useManhuntGameStore.getState().ghostState?.activeEffects[0]?.expiresAt,
     "2026-01-01T00:00:15.000Z",
   );
+  assert.equal(
+    Date.parse(
+      useManhuntGameStore.getState().ghostState.activeEffects[0].expiresAt,
+    ) -
+      Date.parse(
+        useManhuntGameStore.getState().ghostState.activeEffects[0].startedAt,
+      ),
+    15_000,
+  );
 
   socket.emit(
     MANHUNT_EVENTS.GHOST_STATE,
@@ -654,6 +795,110 @@ test("Ghost state is private to the Hider and cannot extend its deadline or uses
     createGhostState({ remainingUses: 0 }),
   );
   assert.equal(useManhuntGameStore.getState().ghostState?.remainingUses, 1);
+  useManhuntGameStore.getState().reset();
+  useRoomStore.getState().clearSession();
+});
+
+test("Ghost events are isolated to the current session", () => {
+  const { socket, unsubscribe } = setupListeners();
+  activateGame(socket);
+  socket.emit(MANHUNT_EVENTS.GHOST_STATE, createGhostState());
+  assert.ok(useManhuntGameStore.getState().ghostState);
+
+  const nextSessionId = "session-next";
+  socket.emit(GAME_EVENTS.GAME_STARTED, {
+    session: createSession({
+      id: nextSessionId,
+      status: "in_progress",
+      state: { ...createSession().state, phase: "active" },
+    }),
+  });
+
+  assert.equal(useManhuntGameStore.getState().ghostState, null);
+  socket.emit(GAME_EVENTS.STATE_UPDATE, {
+    sessionId: nextSessionId,
+    roomCode,
+    updatedAt: startedAt,
+    state: { ...createSession().state, phase: "active" },
+  });
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId: nextSessionId,
+    playerId,
+    team: "runner",
+    freezeAvailable: false,
+  });
+
+  socket.emit(
+    MANHUNT_EVENTS.GHOST_STATE,
+    createGhostState({ serverNow: "2026-01-01T00:00:01.000Z" }),
+  );
+  assert.equal(useManhuntGameStore.getState().ghostState, null);
+
+  socket.emit(
+    MANHUNT_EVENTS.GHOST_STATE,
+    createGhostState({
+      sessionId: nextSessionId,
+      serverNow: "2026-01-01T00:00:01.000Z",
+    }),
+  );
+  assert.equal(
+    useManhuntGameStore.getState().ghostState?.sessionId,
+    nextSessionId,
+  );
+  assert.equal(useManhuntGameStore.getState().ghostState?.remainingUses, 1);
+  unsubscribe();
+  useManhuntGameStore.getState().reset();
+  assert.equal(useManhuntGameStore.getState().ghostState, null);
+  useRoomStore.getState().clearSession();
+});
+
+test("authoritative Ghost state is accepted after reconnect rehydrates the session", () => {
+  const { socket, unsubscribe } = setupListeners();
+  activateGame(socket);
+  socket.emit(MANHUNT_EVENTS.GHOST_STATE, createGhostState());
+  const previousGhostState = useManhuntGameStore.getState().ghostState;
+  assert.ok(previousGhostState);
+
+  const activeSession = {
+    ...createSession(),
+    status: "in_progress",
+    state: {
+      ...createSession().state,
+      phase: "active",
+      activeSince: startedAt,
+    },
+  };
+  socket.emit(GAME_EVENTS.GAME_STARTED, { session: activeSession });
+  assert.strictEqual(
+    useManhuntGameStore.getState().ghostState,
+    previousGhostState,
+  );
+  socket.emit(GAME_EVENTS.STATE_UPDATE, {
+    sessionId,
+    roomCode,
+    updatedAt: startedAt,
+    state: activeSession.state,
+  });
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "runner",
+    freezeAvailable: false,
+  });
+  assert.strictEqual(
+    useManhuntGameStore.getState().ghostState,
+    previousGhostState,
+  );
+  socket.emit(
+    MANHUNT_EVENTS.GHOST_STATE,
+    createGhostState({ serverNow: "2026-01-01T00:00:02.000Z" }),
+  );
+
+  const ghostState = useManhuntGameStore.getState().ghostState;
+  assert.equal(ghostState?.usageLimit, 2);
+  assert.equal(ghostState?.remainingUses, 1);
+  assert.equal(ghostState?.activeEffects[0]?.expiresAt, "2026-01-01T00:00:15.000Z");
+  unsubscribe();
   useManhuntGameStore.getState().reset();
   useRoomStore.getState().clearSession();
 });

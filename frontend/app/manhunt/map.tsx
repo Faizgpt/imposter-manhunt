@@ -47,6 +47,11 @@ import { colors, spacing, typography } from "../../src/theme";
 import { ManhuntCatchAnnouncementQueue } from "../../src/utils/manhunt-catch-announcement-queue";
 import { ManhuntProximityHapticGate } from "../../src/utils/manhunt-proximity-haptics";
 import {
+  activateManhuntFreeze,
+  canActivateManhuntFreeze,
+  shouldPauseManhuntLocationSubmissions,
+} from "../../src/utils/manhunt-freeze";
+import {
   EMPTY_MISSION_PROGRESS,
   formatMissionCountdown,
   getMissionProgressSeconds,
@@ -88,6 +93,7 @@ export default function MapRoute() {
   const [smokeBombPending, setSmokeBombPending] = useState(false);
   const [ghostPending, setGhostPending] = useState(false);
   const [freezeDecoyPending, setFreezeDecoyPending] = useState(false);
+  const [freezePending, setFreezePending] = useState(false);
   const [catchResponseError, setCatchResponseError] = useState<string | null>(
     null,
   );
@@ -98,12 +104,15 @@ export default function MapRoute() {
   const serverTimeOffsetMs = useManhuntGameStore(
     (state) => state.serverTimeOffsetMs,
   );
+  const freezePendingRef = useRef(false);
   const catchResponseBusyRef = useRef(false);
   const lastLocationSentAt = useRef(0);
   const missionProgressRef = useRef<MissionProgressState>(
     EMPTY_MISSION_PROGRESS,
   );
 
+  const now = Math.max(clockNow, Date.now());
+  const serverNow = now + serverTimeOffsetMs;
   const active =
     manhunt.session !== null &&
     manhunt.gameState?.phase === "active";
@@ -114,7 +123,29 @@ export default function MapRoute() {
     manhunt.session !== null &&
     manhunt.gameState?.phase === "countdown" &&
     manhunt.ownTeam === "runner";
-  const canSubmitLocation = active || runnerHeadStart;
+  const frozenUntil =
+    manhunt.freezeState?.phase === "frozen"
+      ? manhunt.freezeState.payload.frozenUntil
+      : null;
+  const canSubmitLocation =
+    (active || runnerHeadStart) &&
+    !shouldPauseManhuntLocationSubmissions(
+      manhunt.ownTeam,
+      manhunt.freezeState?.phase,
+      frozenUntil,
+      serverNow,
+    );
+  const canActivateFreeze = canActivateManhuntFreeze({
+    gamePhase: manhunt.gameState?.phase,
+    ownTeam: manhunt.ownTeam,
+    freezeAvailable: manhunt.freezeAvailable,
+    sessionId: manhunt.session?.id,
+    sessionRoomCode: manhunt.session?.roomCode,
+    roomCode: room?.code,
+    assignedPlayerId: manhunt.ownPlayerId,
+    currentPlayerId: playerId,
+    isCaught: ownPlayerCaught,
+  });
   const boundary =
     manhuntBoundaryRoomCode === room?.code ? manhuntBoundary : null;
 
@@ -305,7 +336,6 @@ export default function MapRoute() {
   const revealVisibleUntil = manhunt.reveal
     ? Date.parse(manhunt.reveal.visibleUntil)
     : 0;
-  const now = Math.max(clockNow, Date.now());
   const missionAssignment = getVisibleMissionAssignment(
     manhunt.ownTeam,
     playerId,
@@ -321,7 +351,6 @@ export default function MapRoute() {
           radiusMeters: missionAssignment.radiusMeters,
         }
       : null;
-  const serverNow = now + serverTimeOffsetMs;
   const activeFootstepsGuidances = (manhunt.footstepsState?.guidances ?? [])
     .filter((guidance) => Date.parse(guidance.expiresAt) > serverNow);
   const activeFootstepsGuidance = activeFootstepsGuidances.reduce<
@@ -621,6 +650,34 @@ export default function MapRoute() {
           : t("manhunt.error.catchSubmit"),
       );
     }
+  };
+
+  const activateFreeze = async () => {
+    await activateManhuntFreeze({
+      pendingRef: freezePendingRef,
+      getContext: () => {
+        const currentGame = useManhuntGameStore.getState();
+        const currentRoom = useRoomStore.getState();
+        return {
+          gamePhase: currentGame.gameState?.phase,
+          ownTeam: currentGame.ownTeam,
+          freezeAvailable: currentGame.freezeAvailable,
+          sessionId: currentGame.session?.id,
+          sessionRoomCode: currentGame.session?.roomCode,
+          roomCode: currentRoom.room?.code,
+          assignedPlayerId: currentGame.ownPlayerId,
+          currentPlayerId: currentRoom.playerId,
+          isCaught:
+            currentGame.ownPlayerId !== null &&
+            currentGame.caughtPlayerIds.includes(currentGame.ownPlayerId),
+        };
+      },
+      onPendingChange: setFreezePending,
+      createRequestId: () => Crypto.randomUUID(),
+      send: emitWithAcknowledgement,
+      onError: (message) => useManhuntGameStore.getState().setError(message),
+      onSuccess: () => useManhuntGameStore.getState().setError(null),
+    });
   };
 
   const activateFootsteps = async () => {
@@ -1084,24 +1141,26 @@ export default function MapRoute() {
             </HudPanel>
           )}
 
-          {manhunt.ownTeam === "runner" && manhunt.freezeState && (
-            <HudPanel style={styles.statusPanel}>
-              <Text style={styles.statusTitle}>
-                {manhunt.freezeState.phase === "warning"
-                  ? t("manhunt.map.freezeWarning")
-                  : t("manhunt.map.frozen")}
-              </Text>
-              <Text style={styles.statusMessage}>
-                {manhunt.freezeState.phase === "warning"
-                  ? t("manhunt.map.freezeTakesEffect", {
-                      seconds: freezeRemainingSeconds,
-                    })
-                  : t("manhunt.map.movementPaused", {
-                      seconds: freezeRemainingSeconds,
-                    })}
-              </Text>
-            </HudPanel>
-          )}
+          {manhunt.ownTeam === "runner" &&
+            manhunt.freezeState &&
+            freezeRemainingSeconds > 0 && (
+              <HudPanel style={styles.statusPanel}>
+                <Text style={styles.statusTitle}>
+                  {manhunt.freezeState.phase === "warning"
+                    ? t("manhunt.map.freezeWarning")
+                    : t("manhunt.map.frozen")}
+                </Text>
+                <Text style={styles.statusMessage}>
+                  {manhunt.freezeState.phase === "warning"
+                    ? t("manhunt.map.freezeTakesEffect", {
+                        seconds: freezeRemainingSeconds,
+                      })
+                    : t("manhunt.map.movementPaused", {
+                        seconds: freezeRemainingSeconds,
+                      })}
+                </Text>
+              </HudPanel>
+            )}
 
           {active &&
             manhunt.ownTeam === "runner" &&
@@ -1191,7 +1250,7 @@ export default function MapRoute() {
                 </Text>
                 {ghostDeadline > serverNow && (
                   <Text style={styles.statusMessage}>
-                    {t("manhunt.map.ability.smokeBombActive", {
+                    {t("manhunt.map.ability.ghostActive", {
                       seconds: ghostRemainingSeconds,
                     })}
                   </Text>
@@ -1281,12 +1340,20 @@ export default function MapRoute() {
             </>
           )}
 
-          <PrimaryButton
-            title={t("manhunt.map.ability.freezeUnavailable")}
-            variant="secondary"
-            disabled
-            onPress={() => undefined}
-          />
+          {manhunt.ownTeam === "hunter" ? (
+            <PrimaryButton
+              title={
+                freezePending
+                  ? t("manhunt.map.ability.activateFreeze")
+                  : canActivateFreeze
+                    ? t("manhunt.map.ability.useFreeze")
+                    : t("manhunt.map.ability.freezeUnavailable")
+              }
+              variant="secondary"
+              disabled={freezePending || !canActivateFreeze}
+              onPress={() => void activateFreeze()}
+            />
+          ) : null}
 
           <View style={styles.mapControls}>
             <IconButton

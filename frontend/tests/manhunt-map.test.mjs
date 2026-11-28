@@ -10,6 +10,51 @@ import {
   getVisibleLateGameClue,
   getVisibleLateGameWarning,
 } from "../src/utils/manhunt-late-game-exposure.ts";
+import { translations } from "../src/i18n/locales.ts";
+
+test("Ghost UI shows server uses and scoped 15-second disclosure copy", async () => {
+  const routeSource = await readFile(
+    new URL("../app/manhunt/map.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(routeSource, /manhunt\.ghostState\.remainingUses/);
+  assert.match(routeSource, /MANHUNT_GHOST_DURATION_SECONDS/);
+  assert.match(routeSource, /ghostRemainingSeconds/);
+  assert.match(routeSource, /manhunt\.map\.ability\.ghostActive/);
+
+  const placeholders = (message) =>
+    [...message.matchAll(/\{([^}]+)\}/g)]
+      .map((match) => match[1])
+      .sort();
+  const futureFlashCopy = {
+    en: /future Hunter location flashes/i,
+    es: /futuros destellos de ubicación/i,
+    fr: /prochains flashes de localisation/i,
+    it: /futuri flash di posizione inviati ai Cacciatori/i,
+  };
+  const priorDisclosureCopy = {
+    en: /previously disclosed locations remain visible/i,
+    es: /ubicaciones ya reveladas siguen visibles/i,
+    fr: /positions déjà révélées restent visibles/i,
+    it: /posizioni già rivelate restano visibili/i,
+  };
+
+  for (const language of ["en", "es", "fr", "it"]) {
+    const available =
+      translations[language]["manhunt.map.ability.ghostAvailableDescription"];
+    const active = translations[language]["manhunt.map.ability.ghostActive"];
+    assert.match(available, futureFlashCopy[language]);
+    assert.match(active, futureFlashCopy[language]);
+    assert.match(available, priorDisclosureCopy[language]);
+    assert.match(active, priorDisclosureCopy[language]);
+    assert.deepEqual(placeholders(available), ["count", "seconds"]);
+    assert.deepEqual(placeholders(active), ["seconds"]);
+  }
+  assert.doesNotMatch(
+    translations.en["manhunt.map.ability.ghostAvailableDescription"],
+    /all location signals|every location signal|erase/i,
+  );
+});
 
 test("late-game clue and warning visibility follows original server deadlines", () => {
   const serverNow = Date.parse("2026-01-01T00:00:10.000Z");

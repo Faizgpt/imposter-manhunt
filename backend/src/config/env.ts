@@ -7,6 +7,8 @@ export interface BackendConfig {
   trustProxyHops: number;
   requireHttps: boolean;
   guestProfiles: SupabaseGuestProfileConfig | null;
+  manhuntFreezeRangeMeters: number | undefined;
+  manhuntGhostUsesPerGame: number | undefined;
   lateGameExposureDurations: LateGameExposureDurations | null;
 }
 
@@ -151,6 +153,33 @@ function parseOptionalPositiveIntegerSetting(
   return parsed;
 }
 
+function parseOptionalPositiveSafeIntegerSetting(
+  name: string,
+  value: string | undefined,
+): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value.trim() === "") {
+    throw new Error(`${name} must be a positive safe integer.`);
+  }
+  return parseOptionalPositiveIntegerSetting(name, value);
+}
+
+function parseOptionalPositiveFiniteNumberSetting(
+  name: string,
+  value: string | undefined,
+): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a positive finite number.`);
+  }
+  return parsed;
+}
+
 function parseLateGameExposureDurations(
   environment: NodeJS.ProcessEnv,
 ): LateGameExposureDurations | null {
@@ -257,6 +286,14 @@ export function loadConfig(
     throw new Error("CLIENT_IP_MODE=railway is only valid in production.");
   }
   const guestProfiles = parseGuestProfilesConfig(environment, nodeEnv);
+  const manhuntFreezeRangeMeters = parseOptionalPositiveFiniteNumberSetting(
+    "MANHUNT_FREEZE_RANGE_METERS",
+    environment.MANHUNT_FREEZE_RANGE_METERS,
+  );
+  const manhuntGhostUsesPerGame = parseOptionalPositiveSafeIntegerSetting(
+    "MANHUNT_GHOST_USES_PER_GAME",
+    environment.MANHUNT_GHOST_USES_PER_GAME,
+  );
   const lateGameExposureDurations =
     parseLateGameExposureDurations(environment);
 
@@ -297,6 +334,8 @@ export function loadConfig(
     trustProxyHops,
     requireHttps: nodeEnv === "production",
     guestProfiles,
+    manhuntFreezeRangeMeters,
+    manhuntGhostUsesPerGame,
     lateGameExposureDurations,
   };
 }

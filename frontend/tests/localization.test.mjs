@@ -569,6 +569,67 @@ test("Manhunt errors translate recognized messages and preserve unknown details"
   }
 });
 
+test("shared Manhunt errors stay generic while Freeze errors remain specific in every locale", () => {
+  const cases = [
+    ["Manhunt is not active.", "manhunt.error.gameNotActive", "shared"],
+    [
+      "This player is not active in Manhunt.",
+      "manhunt.error.playerNotActive",
+      "shared",
+    ],
+    [
+      "Player is not participating in this Manhunt.",
+      "manhunt.error.notParticipating",
+      "shared",
+    ],
+    [
+      "Only hunters can use Freeze.",
+      "manhunt.error.freezeAuthorization",
+      "freeze",
+    ],
+    [
+      "Freeze is disabled until an approved range is configured.",
+      "manhunt.error.freezeUnavailable",
+      "freeze",
+    ],
+    [
+      "A recent, accurate Hunter location is required to use Freeze.",
+      "manhunt.error.freezeLocation",
+      "freeze",
+    ],
+    [
+      "Could not activate Freeze.",
+      "manhunt.error.activateFreeze",
+      "freeze",
+    ],
+    [
+      "A Freeze activation is already in progress.",
+      "manhunt.error.freezeOverlap",
+      "freeze",
+    ],
+    [
+      "This Freeze activation request has already been used.",
+      "manhunt.error.freezeRequestUsed",
+      "freeze",
+    ],
+  ];
+
+  for (const language of ["en", "es", "fr", "it"]) {
+    const t = (key, values) => translate(language, key, values);
+    for (const [message, key, scope] of cases) {
+      assert.ok(
+        Object.hasOwn(translations[language], key),
+        `${language} is missing ${key}`,
+      );
+      const localized = localizeManhuntError(message, t);
+      assert.equal(localized, translations[language][key]);
+      if (scope === "shared") {
+        assert.equal(key.startsWith("manhunt.error.freeze"), false);
+      }
+    }
+  }
+});
+
 test("Manhunt screens and shared UI use catalog-backed copy", async () => {
   const screens = {
     mode: {

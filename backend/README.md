@@ -47,6 +47,8 @@ production values:
 | `CLIENT_IP_MODE` | Set explicitly to `railway` on Railway; it is not enabled automatically on other providers. |
 | `TRUST_PROXY_HOPS` | Used only with `CLIENT_IP_MODE=socket` on other reverse-proxy providers. Do not set it in Railway mode. |
 | `RECONNECT_GRACE_PERIOD_MS` | Optional reconnect window in milliseconds; defaults to 120000. |
+| `MANHUNT_FREEZE_RANGE_METERS` | Optional positive finite distance in metres for selecting eligible Hiders within range of any active Hunter. The approved value is `2`; leave unset to keep Freeze disabled. |
+| `MANHUNT_GHOST_USES_PER_GAME` | Optional positive safe integer limit of Ghost activations per eligible Hider per game. The approved value is `2`; leave unset to keep Ghost disabled. Each effect lasts 15 seconds. |
 
 Terminate TLS at the hosting provider or a reverse proxy. The frontend must use
 an `https://` public API URL; Socket.IO then uses secure WebSockets. The backend

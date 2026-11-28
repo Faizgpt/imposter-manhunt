@@ -11,10 +11,58 @@ test("development config defaults to permissive origins and approved exposure du
   assert.equal(config.trustProxyHops, 0);
   assert.equal(config.requireHttps, false);
   assert.equal(config.guestProfiles, null);
+  assert.equal(config.manhuntFreezeRangeMeters, undefined);
+  assert.equal(config.manhuntGhostUsesPerGame, undefined);
   assert.deepEqual(config.lateGameExposureDurations, {
     clueDurationSeconds: 15,
     warningDurationSeconds: 5,
   });
+});
+
+test("Manhunt Freeze range is optional and requires a positive finite number", () => {
+  assert.equal(loadConfig({}).manhuntFreezeRangeMeters, undefined);
+  assert.equal(
+    loadConfig({ MANHUNT_FREEZE_RANGE_METERS: "2" })
+      .manhuntFreezeRangeMeters,
+    2,
+  );
+
+  for (const value of ["", " ", "not-a-number", "Infinity", "NaN", "0", "-1"]) {
+    assert.throws(
+      () => loadConfig({ MANHUNT_FREEZE_RANGE_METERS: value }),
+      /must be a positive finite number/,
+      `expected ${JSON.stringify(value)} to be rejected`,
+    );
+  }
+});
+
+test("Manhunt Ghost uses are optional positive safe integers", () => {
+  assert.equal(loadConfig({}).manhuntGhostUsesPerGame, undefined);
+  assert.equal(
+    loadConfig({ MANHUNT_GHOST_USES_PER_GAME: "2" })
+      .manhuntGhostUsesPerGame,
+    2,
+  );
+
+  for (const value of [
+    "",
+    " ",
+    "not-a-number",
+    "2uses",
+    "Infinity",
+    "-Infinity",
+    "NaN",
+    "0",
+    "-1",
+    "1.5",
+    "9007199254740992",
+  ]) {
+    assert.throws(
+      () => loadConfig({ MANHUNT_GHOST_USES_PER_GAME: value }),
+      /must be a positive safe integer/,
+      `expected ${JSON.stringify(value)} to be rejected`,
+    );
+  }
 });
 
 test("late-game exposure configuration accepts only approved durations", () => {

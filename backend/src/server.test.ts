@@ -93,6 +93,8 @@ const TEST_CONFIG: BackendConfig = {
   trustProxyHops: 0,
   requireHttps: false,
   guestProfiles: null,
+  manhuntFreezeRangeMeters: undefined,
+  manhuntGhostUsesPerGame: undefined,
   lateGameExposureDurations: null,
 };
 
@@ -259,6 +261,44 @@ test("production config supplies approved late-game durations to ManhuntGameServ
   assert.deepEqual(
     Reflect.get(server.manhuntGameService, "lateGameExposureDurations"),
     configuredDurations,
+  );
+});
+
+test("Manhunt service construction keeps Freeze disabled without a configured range", async (t) => {
+  const config = loadConfig({});
+  assert.equal(config.manhuntFreezeRangeMeters, undefined);
+  const { server } = await createTestServer(t, config);
+  assert.equal(
+    Reflect.get(server.manhuntGameService, "freezeRangeMeters"),
+    undefined,
+  );
+});
+
+test("Manhunt service construction receives the validated Freeze range", async (t) => {
+  const config = loadConfig({ MANHUNT_FREEZE_RANGE_METERS: "2" });
+  const { server } = await createTestServer(t, config);
+  assert.equal(
+    Reflect.get(server.manhuntGameService, "freezeRangeMeters"),
+    2,
+  );
+});
+
+test("Manhunt service construction keeps Ghost disabled without configured uses", async (t) => {
+  const config = loadConfig({});
+  assert.equal(config.manhuntGhostUsesPerGame, undefined);
+  const { server } = await createTestServer(t, config);
+  assert.equal(
+    Reflect.get(server.manhuntGameService, "ghostUsageLimit"),
+    undefined,
+  );
+});
+
+test("Manhunt service construction receives the validated Ghost use limit", async (t) => {
+  const config = loadConfig({ MANHUNT_GHOST_USES_PER_GAME: "2" });
+  const { server } = await createTestServer(t, config);
+  assert.equal(
+    Reflect.get(server.manhuntGameService, "ghostUsageLimit"),
+    2,
   );
 });
 
@@ -3481,6 +3521,9 @@ test("Manhunt Freeze sockets authorize Hunters and privately deliver effects", a
   const started = await Promise.all(startedEvents);
   const assignments = await Promise.all(teamAssignments);
   const sessionId = started[0]!.session.id;
+  for (const assignment of assignments) {
+    assert.equal(assignment.freezeAvailable, assignment.team === "hunter");
+  }
   const hunterIndex = assignments.findIndex(
     (assignment) => assignment.team === "hunter",
   );

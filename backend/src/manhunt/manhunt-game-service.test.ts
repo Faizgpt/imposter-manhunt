@@ -85,8 +85,10 @@ class ManualRuntime implements GameRuntime {
   private timers = new Map<number, ManualTimer>();
   private cancelledCallbacks: Array<() => void> = [];
   scheduleCalls = 0;
+  cancelCalls = 0;
   failScheduleOnCall?: number;
   failScheduleDelayMs?: number;
+  failCancelOnCall?: number;
   onSchedule?: (delayMs: number) => void;
   now(): Date {
     return new Date(this.currentTime);
@@ -107,6 +109,10 @@ class ManualRuntime implements GameRuntime {
     });
     return {
       cancel: () => {
+        this.cancelCalls += 1;
+        if (this.failCancelOnCall === this.cancelCalls) {
+          throw new Error("injected timer cancellation failure");
+        }
         const timer = this.timers.get(timerId);
         if (timer) {
           this.cancelledCallbacks.push(timer.callback);
@@ -131,6 +137,9 @@ class ManualRuntime implements GameRuntime {
         return;
       }
     }
+  }
+  elapseWithoutRunningTimers(delayMs: number): void {
+    this.currentTime += delayMs;
   }
   get pendingTimerCount(): number {
     return this.timers.size;
@@ -582,11 +591,12 @@ function startActiveGame(harness: ReturnType<typeof createHarness>) {
 function activateFreezeGame(
   harness: ReturnType<typeof createHarness>,
   runnerDistancesMeters = [20, 40, 80],
+  hunterCount = validSettings.hunterCount,
 ) {
   harness.service.updateSettings(
     harness.roomCode,
     harness.hostSocket,
-    validSettings,
+    { ...validSettings, hunterCount },
   );
   const session = harness.service.startGame(
     harness.roomCode,
@@ -622,6 +632,74 @@ function activateFreezeGame(
     );
   }
   return { session, hunters, runners, center };
+}
+
+function setStoredLocationAccuracy(
+  harness: ReturnType<typeof createHarness>,
+  playerId: PlayerId,
+  accuracyMeters: number | undefined,
+): void {
+  const locations = currentManhuntRecord(harness).locations as Map<
+    PlayerId,
+    Record<string, unknown>
+  >;
+  const location = locations.get(playerId);
+  assert.ok(location);
+  if (accuracyMeters === undefined) {
+    delete location.accuracyMeters;
+  } else {
+    location.accuracyMeters = accuracyMeters;
+  }
+}
+
+function getScheduledGameTimers(
+  harness: ReturnType<typeof createHarness>,
+): Map<GameSessionId, Set<GameTimer>> {
+  return Reflect.get(harness.service, "scheduledGameTimers") as Map<
+    GameSessionId,
+    Set<GameTimer>
+  >;
+}
+
+function isolateGameTimers(
+  harness: ReturnType<typeof createHarness>,
+  sessionId: GameSessionId,
+): void {
+  const timers = getScheduledGameTimers(harness);
+  for (const timer of timers.get(sessionId) ?? []) {
+    timer.cancel();
+  }
+  timers.delete(sessionId);
+}
+
+function getCurrentGameRecord(
+  harness: ReturnType<typeof createHarness>,
+): object {
+  const currentGames = Reflect.get(harness.service, "currentGames") as Map<
+    RoomCode,
+    object
+  >;
+  const game = currentGames.get(harness.roomCode);
+  assert.ok(game);
+  return game;
+}
+
+function scheduleTrackedTimerForTest(
+  harness: ReturnType<typeof createHarness>,
+  game: object,
+  callback: () => void,
+  delayMs: number,
+): GameTimer {
+  const scheduleTrackedTimer = Reflect.get(
+    harness.service,
+    "scheduleTrackedTimer",
+  );
+  assert.equal(typeof scheduleTrackedTimer, "function");
+  return Reflect.apply(scheduleTrackedTimer, harness.service, [
+    game,
+    callback,
+    delayMs,
+  ]) as GameTimer;
 }
 
 function activateLateGame(
@@ -2409,7 +2487,7 @@ test("mission completion requires fresh accurate locations inside the five-metre
       harness.roomCode,
       socketIdForPlayer(harness, mission.playerId),
       mission.payload.center,
-      1,
+      MANHUNT_MISSION_MAX_ACCURACY_METERS,
     );
     if (sample < 2) {
       harness.runtime.advance(5_000);
@@ -3017,6 +3095,7 @@ test("catch requests accept exactly 1.5 metres and only mark caught after civili
                 ? eastOffsetMeters(MANHUNT_CATCH_DISTANCE_METERS)
                 : eastOffsetMeters(50),
           },
+      3,
     );
   }
 
@@ -3080,6 +3159,7 @@ test("catch requests accept exactly 1.5 metres and only mark caught after civili
     harness.roomCode,
     socketIdForPlayer(harness, secondRunner.playerId),
     { latitude: 0, longitude: eastOffsetMeters(1.4) },
+    3,
   );
   const secondRequest = harness.service.attemptCatch(
     harness.roomCode,
@@ -3495,6 +3575,63 @@ test("readiness is retained through setup and reconnect resume restores complete
   assert.equal(snapshot?.state.state.phase, "finished");
 });
 
+test("team assignments and resume snapshots expose server-derived Freeze availability", () => {
+  const configured = createHarness(4, new ManualRuntime(), {
+    freezeRangeMeters: 2,
+  });
+  configured.service.updateSettings(
+    configured.roomCode,
+    configured.hostSocket,
+    validSettings,
+  );
+  configured.service.startGame(configured.roomCode, configured.hostSocket);
+
+  const hunter = configured.assignments.find(
+    (assignment) => assignment.team === "hunter",
+  )!;
+  const hider = configured.assignments.find(
+    (assignment) => assignment.team === "runner",
+  )!;
+  assert.equal(hunter.freezeAvailable, true);
+  assert.equal(hider.freezeAvailable, false);
+  assert.deepEqual(
+    configured.service.getResumeSnapshot(configured.roomCode, hunter.playerId)
+      ?.teamAssignment,
+    hunter,
+  );
+  assert.deepEqual(
+    configured.service.getResumeSnapshot(configured.roomCode, hider.playerId)
+      ?.teamAssignment,
+    hider,
+  );
+
+  for (const freezeRangeMeters of [undefined, 0, -1, Number.NaN, Infinity]) {
+    const unavailable = createHarness(4, new ManualRuntime(), {
+      ...(freezeRangeMeters === undefined ? {} : { freezeRangeMeters }),
+    });
+    unavailable.service.updateSettings(
+      unavailable.roomCode,
+      unavailable.hostSocket,
+      validSettings,
+    );
+    unavailable.service.startGame(
+      unavailable.roomCode,
+      unavailable.hostSocket,
+    );
+    const unavailableHunter = unavailable.assignments.find(
+      (assignment) => assignment.team === "hunter",
+    )!;
+    assert.equal(unavailableHunter.freezeAvailable, false);
+    assert.equal(
+      unavailable.service.getResumeSnapshot(
+        unavailable.roomCode,
+        unavailableHunter.playerId,
+      )?.teamAssignment.freezeAvailable,
+      false,
+    );
+  }
+});
+
 test("Freeze requires an active Hunter and remains disabled without an approved range", () => {
   const harness = createHarness();
   harness.service.updateSettings(
@@ -3645,6 +3782,223 @@ test("Freeze requires fresh accurate locations for Hunters and eligible Hiders",
     FREEZE_REQUEST_ONE,
   );
   assert.equal(staleHiders.freezeWarnings.length, 0);
+});
+
+test("Freeze accepts exactly two-metre accuracy for the activating Hunter and Hider", () => {
+  const harness = createHarness(2, new ManualRuntime(), {
+    freezeRangeMeters: 2,
+  });
+  const { session, hunters, runners, center } = activateFreezeGame(
+    harness,
+    [1],
+    1,
+  );
+  const hunterId = hunters[0]!;
+  const hiderId = runners[0]!;
+  harness.service.recordLocation(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunterId),
+    center,
+    2,
+  );
+  harness.service.recordLocation(
+    harness.roomCode,
+    socketIdForPlayer(harness, hiderId),
+    {
+      latitude: center.latitude + eastOffsetMeters(1),
+      longitude: center.longitude,
+    },
+    2,
+  );
+
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunterId),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+
+  assert.deepEqual(
+    harness.freezeWarnings.map(({ playerId }) => playerId),
+    [hiderId],
+  );
+});
+
+test("Freeze rejects Hunters with inaccurate, missing, or invalid stored accuracy", () => {
+  for (const accuracyMeters of [
+    2.01,
+    undefined,
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    const harness = createHarness(2, new ManualRuntime(), {
+      freezeRangeMeters: 2,
+    });
+    const { session, hunters } = activateFreezeGame(harness, [1], 1);
+    const hunterId = hunters[0]!;
+    setStoredLocationAccuracy(harness, hunterId, accuracyMeters);
+
+    if (
+      accuracyMeters !== undefined &&
+      (!Number.isFinite(accuracyMeters) || accuracyMeters <= 0)
+    ) {
+      assertAppError(
+        () =>
+          harness.service.recordLocation(
+            harness.roomCode,
+            socketIdForPlayer(harness, hunterId),
+            validSettings.boundary.center,
+            accuracyMeters,
+          ),
+        "INVALID_PAYLOAD",
+      );
+    }
+    assertAppError(
+      () =>
+        harness.service.activateFreeze(
+          harness.roomCode,
+          socketIdForPlayer(harness, hunterId),
+          session.id,
+          FREEZE_REQUEST_ONE,
+        ),
+      "GAME_NOT_READY",
+    );
+    assert.equal(harness.freezeWarnings.length, 0);
+  }
+});
+
+test("Freeze excludes Hiders with inaccurate, missing, or invalid stored accuracy", () => {
+  for (const accuracyMeters of [
+    2.01,
+    undefined,
+    0,
+    -1,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ]) {
+    const harness = createHarness(2, new ManualRuntime(), {
+      freezeRangeMeters: 50,
+    });
+    const { session, hunters, runners } = activateFreezeGame(harness, [1], 1);
+    const hiderId = runners[0]!;
+    setStoredLocationAccuracy(harness, hiderId, accuracyMeters);
+
+    if (
+      accuracyMeters !== undefined &&
+      (!Number.isFinite(accuracyMeters) || accuracyMeters <= 0)
+    ) {
+      assertAppError(
+        () =>
+          harness.service.recordLocation(
+            harness.roomCode,
+            socketIdForPlayer(harness, hiderId),
+            validSettings.boundary.center,
+            accuracyMeters,
+          ),
+        "INVALID_PAYLOAD",
+      );
+    }
+    harness.service.activateFreeze(
+      harness.roomCode,
+      socketIdForPlayer(harness, hunters[0]!),
+      session.id,
+      FREEZE_REQUEST_ONE,
+    );
+    assert.equal(harness.freezeWarnings.length, 0);
+  }
+});
+
+test("Freeze ignores inaccurate secondary Hunters but accepts valid range references", () => {
+  for (const [secondaryAccuracy, expectedHider] of [
+    [2.01, undefined],
+    [2, true],
+  ] as const) {
+    const harness = createHarness(5, new ManualRuntime(), {
+      freezeRangeMeters: 50,
+    });
+    const { session, hunters, runners, center } = activateFreezeGame(
+      harness,
+      [201, 300, 400],
+      2,
+    );
+    const secondaryHunter = hunters[1]!;
+    const firstHider = runners[0]!;
+    harness.service.recordLocation(
+      harness.roomCode,
+      socketIdForPlayer(harness, secondaryHunter),
+      {
+        latitude: center.latitude + eastOffsetMeters(200),
+        longitude: center.longitude,
+      },
+      secondaryAccuracy,
+    );
+    harness.service.recordLocation(
+      harness.roomCode,
+      socketIdForPlayer(harness, firstHider),
+      {
+        latitude: center.latitude + eastOffsetMeters(201),
+        longitude: center.longitude,
+      },
+      2,
+    );
+
+    harness.service.activateFreeze(
+      harness.roomCode,
+      socketIdForPlayer(harness, hunters[0]!),
+      session.id,
+      FREEZE_REQUEST_ONE,
+    );
+
+    assert.equal(
+      harness.freezeWarnings.some(({ playerId }) => playerId === firstHider),
+      expectedHider === true,
+    );
+  }
+});
+
+test("Freeze uses server-recorded coordinates at the configured two-metre range", () => {
+  const harness = createHarness(3, new ManualRuntime(), {
+    freezeRangeMeters: 2,
+  });
+  const { session, hunters, runners, center } = activateFreezeGame(
+    harness,
+    [1.999999, 2.01],
+    1,
+  );
+  const hunterId = hunters[0]!;
+  harness.service.recordLocation(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunterId),
+    center,
+    2,
+  );
+  for (const [index, hiderId] of runners.entries()) {
+    harness.service.recordLocation(
+      harness.roomCode,
+      socketIdForPlayer(harness, hiderId),
+      {
+        latitude:
+          center.latitude +
+          eastOffsetMeters(index === 0 ? 1.999999 : 2.01),
+        longitude: center.longitude,
+      },
+      2,
+    );
+  }
+
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunterId),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+
+  assert.deepEqual(
+    harness.freezeWarnings.map(({ playerId }) => playerId),
+    [runners[0]],
+  );
 });
 
 test("Freeze warns all in-range Hiders privately, then freezes for exactly seven seconds", () => {
@@ -3852,6 +4206,448 @@ test("Freeze activation IDs are idempotent and overlapping rounds are rejected w
   assertAppError(() => activate(FREEZE_REQUEST_ONE), "GAME_NOT_READY");
   activate("00000000-0000-4000-8000-000000000003");
   assert.equal(harness.freezeWarnings.length, 2);
+});
+
+test("Freeze warning timer setup failure publishes no warning and permits retry", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(harness, [1]);
+  const hunterSocket = socketIdForPlayer(harness, hunters[0]!);
+  runtime.failScheduleOnCall = runtime.scheduleCalls + 1;
+
+  assert.throws(
+    () =>
+      harness.service.activateFreeze(
+        harness.roomCode,
+        hunterSocket,
+        session.id,
+        FREEZE_REQUEST_ONE,
+      ),
+    /injected timer setup failure/,
+  );
+  assert.equal(harness.freezeWarnings.length, 0);
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runners[0]!)
+      ?.freezeWarning,
+    undefined,
+  );
+
+  runtime.failScheduleOnCall = undefined;
+  harness.service.activateFreeze(
+    harness.roomCode,
+    hunterSocket,
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+  assert.equal(harness.freezeWarnings.length, 1);
+});
+
+test("Freeze expiry timer setup failure cancels the warning without freezing Hiders", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(3, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(harness, [1, 2]);
+  runtime.failScheduleDelayMs = MANHUNT_FREEZE_DURATION_SECONDS * 1_000;
+
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunters[0]!),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+  runtime.advance(MANHUNT_FREEZE_WARNING_SECONDS * 1_000);
+  runtime.failScheduleDelayMs = undefined;
+
+  assert.equal(harness.frozenPlayers.length, 0);
+  assert.deepEqual(
+    harness.freezeEnds.map(({ playerId }) => playerId).sort(),
+    [...runners].sort(),
+  );
+  for (const runnerId of runners) {
+    assert.equal(
+      harness.service.getResumeSnapshot(harness.roomCode, runnerId)
+        ?.playerFrozen,
+      undefined,
+    );
+    assert.equal(
+      harness.service.recordLocation(
+        harness.roomCode,
+        socketIdForPlayer(harness, runnerId),
+        { latitude: 51.5075, longitude: -0.1278 },
+        1,
+      ).sessionId,
+      session.id,
+    );
+  }
+});
+
+test("Freeze deadline reconciliation clears delayed expiry before location validation", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(harness, [1]);
+  const runnerId = runners[0]!;
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunters[0]!),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+  runtime.advance(MANHUNT_FREEZE_WARNING_SECONDS * 1_000);
+  assert.equal(harness.frozenPlayers.length, 1);
+
+  runtime.elapseWithoutRunningTimers(
+    MANHUNT_FREEZE_DURATION_SECONDS * 1_000 + 1,
+  );
+  assert.equal(
+    harness.service.recordLocation(
+      harness.roomCode,
+      socketIdForPlayer(harness, runnerId),
+      { latitude: 51.5075, longitude: -0.1278 },
+      1,
+    ).sessionId,
+    session.id,
+  );
+  assert.equal(harness.freezeEnds.length, 1);
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runnerId)
+      ?.playerFrozen,
+    undefined,
+  );
+  runtime.runCancelledCallbacks();
+  assert.equal(harness.freezeEnds.length, 1);
+});
+
+test("Freeze resume snapshots never restore a deadline that has expired", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(harness, [1]);
+  const runnerId = runners[0]!;
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunters[0]!),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+  runtime.advance(MANHUNT_FREEZE_WARNING_SECONDS * 1_000);
+  runtime.elapseWithoutRunningTimers(
+    MANHUNT_FREEZE_DURATION_SECONDS * 1_000 + 1,
+  );
+
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runnerId)
+      ?.playerFrozen,
+    undefined,
+  );
+  assert.equal(harness.freezeEnds.length, 1);
+  assert.equal(
+    harness.service.recordLocation(
+      harness.roomCode,
+      socketIdForPlayer(harness, runnerId),
+      { latitude: 51.5075, longitude: -0.1278 },
+      1,
+    ).sessionId,
+    session.id,
+  );
+});
+
+test("Freeze cancellation failure clears the round and stale callbacks cannot affect its replacement", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(harness, [1]);
+  const hunterSocket = socketIdForPlayer(harness, hunters[0]!);
+  harness.service.activateFreeze(
+    harness.roomCode,
+    hunterSocket,
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+
+  const currentGames = Reflect.get(harness.service, "currentGames") as Map<
+    string,
+    unknown
+  >;
+  const game = currentGames.get(harness.roomCode);
+  const clearFreezeRound = Reflect.get(
+    harness.service,
+    "clearFreezeRound",
+  );
+  assert.equal(typeof clearFreezeRound, "function");
+  runtime.failCancelOnCall = runtime.cancelCalls + 1;
+  Reflect.apply(clearFreezeRound, harness.service, [game, true]);
+
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runners[0]!)
+      ?.freezeWarning,
+    undefined,
+  );
+  harness.service.activateFreeze(
+    harness.roomCode,
+    hunterSocket,
+    session.id,
+    FREEZE_REQUEST_TWO,
+  );
+  assert.equal(harness.freezeWarnings.length, 2);
+
+  runtime.advance(MANHUNT_FREEZE_WARNING_SECONDS * 1_000);
+  assert.deepEqual(
+    harness.frozenPlayers.map(({ payload }) => payload.requestId),
+    [FREEZE_REQUEST_TWO],
+  );
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runners[0]!)
+      ?.playerFrozen?.requestId,
+    FREEZE_REQUEST_TWO,
+  );
+});
+
+test("Multiple Hunters cannot create overlapping Freeze rounds", () => {
+  const harness = createHarness(5, new ManualRuntime(), {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(
+    harness,
+    [10, 20, 30],
+    2,
+  );
+  assert.equal(hunters.length, 2);
+
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunters[0]!),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+  assertAppError(
+    () =>
+      harness.service.activateFreeze(
+        harness.roomCode,
+        socketIdForPlayer(harness, hunters[1]!),
+        session.id,
+        FREEZE_REQUEST_TWO,
+      ),
+    "GAME_NOT_READY",
+  );
+  assert.deepEqual(
+    harness.freezeWarnings.map(({ playerId }) => playerId).sort(),
+    [...runners].sort(),
+  );
+
+  harness.runtime.advance(MANHUNT_FREEZE_WARNING_SECONDS * 1_000);
+  assert.deepEqual(
+    harness.frozenPlayers.map(({ playerId }) => playerId).sort(),
+    [...runners].sort(),
+  );
+});
+
+test("Tracked timer firing removes its handle and empty session set", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session } = activateFreezeGame(harness, [1]);
+  isolateGameTimers(harness, session.id);
+  const game = getCurrentGameRecord(harness);
+  const tracking = getScheduledGameTimers(harness);
+
+  const timer = scheduleTrackedTimerForTest(
+    harness,
+    game,
+    () => undefined,
+    1_000,
+  );
+  assert.deepEqual([...tracking.get(session.id) ?? []], [timer]);
+
+  runtime.advance(1_000);
+
+  assert.equal(tracking.has(session.id), false);
+  assert.equal(runtime.pendingTimerCount, 0);
+});
+
+test("Tracked timer cleanup runs before a callback error is propagated", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session } = activateFreezeGame(harness, [1]);
+  isolateGameTimers(harness, session.id);
+  const game = getCurrentGameRecord(harness);
+  const tracking = getScheduledGameTimers(harness);
+
+  scheduleTrackedTimerForTest(
+    harness,
+    game,
+    () => {
+      throw new Error("injected tracked callback failure");
+    },
+    1_000,
+  );
+
+  assert.throws(
+    () => runtime.advance(1_000),
+    /injected tracked callback failure/,
+  );
+  assert.equal(tracking.has(session.id), false);
+});
+
+test("Tracked timer cleanup does not delete a newer session timer set", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session } = activateFreezeGame(harness, [1]);
+  isolateGameTimers(harness, session.id);
+  const game = getCurrentGameRecord(harness);
+  const tracking = getScheduledGameTimers(harness);
+  let callbackCount = 0;
+
+  const timer = scheduleTrackedTimerForTest(
+    harness,
+    game,
+    () => {
+      callbackCount += 1;
+    },
+    1_000,
+  );
+  const originalSet = tracking.get(session.id);
+  assert.ok(originalSet);
+  const replacementTimer: GameTimer = { cancel: () => undefined };
+  const replacementSet = new Set([replacementTimer]);
+  tracking.set(session.id, replacementSet);
+
+  runtime.advance(1_000);
+
+  assert.equal(originalSet.size, 0);
+  assert.equal(callbackCount, 1);
+  assert.strictEqual(tracking.get(session.id), replacementSet);
+  assert.equal(replacementSet.has(timer), false);
+});
+
+test("Freeze deadline reconciliation cancels the pending warning timer", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(harness, [1]);
+  isolateGameTimers(harness, session.id);
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunters[0]!),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+  const cancelCallsBeforeReconciliation = runtime.cancelCalls;
+
+  runtime.elapseWithoutRunningTimers(
+    MANHUNT_FREEZE_WARNING_SECONDS * 1_000,
+  );
+  const snapshot = harness.service.getResumeSnapshot(
+    harness.roomCode,
+    runners[0]!,
+  );
+
+  assert.equal(runtime.cancelCalls, cancelCallsBeforeReconciliation + 1);
+  assert.equal(snapshot?.playerFrozen?.requestId, FREEZE_REQUEST_ONE);
+  assert.equal(harness.frozenPlayers.length, 1);
+  assert.equal(runtime.pendingTimerCount, 1);
+});
+
+test("Freeze reconciliation survives warning cancellation failure and stale callbacks", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters, runners } = activateFreezeGame(harness, [1]);
+  isolateGameTimers(harness, session.id);
+  const hunterSocket = socketIdForPlayer(harness, hunters[0]!);
+  harness.service.activateFreeze(
+    harness.roomCode,
+    hunterSocket,
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+  runtime.failCancelOnCall = runtime.cancelCalls + 1;
+
+  runtime.elapseWithoutRunningTimers(
+    MANHUNT_FREEZE_WARNING_SECONDS * 1_000,
+  );
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runners[0]!)
+      ?.playerFrozen?.requestId,
+    FREEZE_REQUEST_ONE,
+  );
+  assert.equal(harness.frozenPlayers.length, 1);
+  runtime.failCancelOnCall = undefined;
+
+  runtime.elapseWithoutRunningTimers(
+    MANHUNT_FREEZE_DURATION_SECONDS * 1_000 + 1,
+  );
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runners[0]!)
+      ?.playerFrozen,
+    undefined,
+  );
+  harness.service.recordLocation(
+    harness.roomCode,
+    hunterSocket,
+    validSettings.boundary.center,
+    1,
+  );
+  harness.service.activateFreeze(
+    harness.roomCode,
+    hunterSocket,
+    session.id,
+    FREEZE_REQUEST_TWO,
+  );
+
+  runtime.advance(0);
+
+  assert.equal(harness.frozenPlayers.length, 1);
+  assert.equal(
+    harness.service.getResumeSnapshot(harness.roomCode, runners[0]!)
+      ?.freezeWarning?.requestId,
+    FREEZE_REQUEST_TWO,
+  );
+  runtime.advance(MANHUNT_FREEZE_WARNING_SECONDS * 1_000);
+  assert.deepEqual(
+    harness.frozenPlayers.map(({ payload }) => payload.requestId),
+    [FREEZE_REQUEST_ONE, FREEZE_REQUEST_TWO],
+  );
+});
+
+test("Normal Freeze warning callback starts one seven-second Freeze", () => {
+  const runtime = new ManualRuntime();
+  const harness = createHarness(2, runtime, {
+    freezeRangeMeters: TEST_ONLY_FREEZE_RANGE_METERS,
+  });
+  const { session, hunters } = activateFreezeGame(harness, [1]);
+  isolateGameTimers(harness, session.id);
+  harness.service.activateFreeze(
+    harness.roomCode,
+    socketIdForPlayer(harness, hunters[0]!),
+    session.id,
+    FREEZE_REQUEST_ONE,
+  );
+
+  runtime.advance(MANHUNT_FREEZE_WARNING_SECONDS * 1_000);
+  assert.equal(harness.frozenPlayers.length, 1);
+  runtime.advance(0);
+  assert.equal(harness.frozenPlayers.length, 1);
+  assert.equal(
+    runtime.hasPendingTimerDueIn(MANHUNT_FREEZE_DURATION_SECONDS * 1_000),
+    true,
+  );
+
+  runtime.advance(MANHUNT_FREEZE_DURATION_SECONDS * 1_000);
+  assert.equal(harness.freezeEnds.length, 1);
 });
 
 test("Freeze cleanup handles disconnect, departure, catch, and game end", () => {

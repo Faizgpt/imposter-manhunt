@@ -45,6 +45,7 @@ interface ManhuntGameStateStore {
   playersAtStart: Player[];
   ownTeam: ManhuntTeam | null;
   ownPlayerId: PlayerId | null;
+  freezeAvailable: boolean;
   reveal: LocationFlashPayload | null;
   missionAssignment: ManhuntMissionAssignmentPayload | null;
   missionReveal: ManhuntMissionRevealPayload | null;
@@ -73,6 +74,7 @@ interface ManhuntGameStateStore {
     sessionId: string,
     playerId: PlayerId,
     team: ManhuntTeam,
+    freezeAvailable?: boolean,
   ) => void;
   setReveal: (payload: LocationFlashPayload) => void;
   clearReveal: () => void;
@@ -135,6 +137,7 @@ export const useManhuntGameStore = create<ManhuntGameStateStore>((set, get) => (
   playersAtStart: [],
   ownTeam: null,
   ownPlayerId: null,
+  freezeAvailable: false,
   reveal: null,
   missionAssignment: null,
   missionReveal: null,
@@ -160,12 +163,17 @@ export const useManhuntGameStore = create<ManhuntGameStateStore>((set, get) => (
     if (session.gameMode !== "manhunt") {
       return;
     }
+    const current = get();
+    const isSameSession =
+      current.session?.id === session.id &&
+      current.session.roomCode === session.roomCode;
     set({
       session,
       gameState: session.state,
       playersAtStart: players,
       ownTeam: null,
       ownPlayerId: null,
+      freezeAvailable: isSameSession ? current.freezeAvailable : false,
       caughtPlayerIds: [],
       result: null,
       countdown: null,
@@ -179,6 +187,7 @@ export const useManhuntGameStore = create<ManhuntGameStateStore>((set, get) => (
       freezeState: null,
       footstepsState: null,
       smokeBombState: null,
+      ghostState: isSameSession ? current.ghostState : null,
       completedFreezeRequestIds: [],
       freezeDecoyState: null,
       freezeDecoyUsageState: null,
@@ -231,7 +240,7 @@ export const useManhuntGameStore = create<ManhuntGameStateStore>((set, get) => (
     });
   },
   setPlayersAtStart: (players) => set({ playersAtStart: players }),
-  setOwnTeam: (sessionId, playerId, team) => {
+  setOwnTeam: (sessionId, playerId, team, freezeAvailable = false) => {
     const session = get().session;
     if (!session || session.id !== sessionId) {
       return;
@@ -240,6 +249,7 @@ export const useManhuntGameStore = create<ManhuntGameStateStore>((set, get) => (
     set({
       ownTeam: team,
       ownPlayerId: playerId,
+      freezeAvailable: team === "hunter" && freezeAvailable === true,
       ...(team !== "runner" || current.ownPlayerId !== playerId
         ? { missionAssignment: null }
         : {}),
@@ -263,7 +273,9 @@ export const useManhuntGameStore = create<ManhuntGameStateStore>((set, get) => (
       ...(team !== "runner" || current.ownPlayerId !== playerId
         ? { smokeBombState: null }
         : {}),
-      ...(team !== "runner" || current.ownPlayerId !== playerId
+      ...(team !== "runner" ||
+        current.ghostState?.sessionId !== sessionId ||
+        current.ghostState?.playerId !== playerId
         ? { ghostState: null }
         : {}),
       ...(team !== "hunter" ? { lateGameClueState: null } : {}),
@@ -796,6 +808,7 @@ export const useManhuntGameStore = create<ManhuntGameStateStore>((set, get) => (
       playersAtStart: [],
       ownTeam: null,
       ownPlayerId: null,
+      freezeAvailable: false,
       reveal: null,
       missionAssignment: null,
       missionReveal: null,

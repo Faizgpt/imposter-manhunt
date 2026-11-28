@@ -219,6 +219,7 @@ export interface ManhuntTeamAssignmentPayload {
   sessionId: GameSessionId;
   playerId: PlayerId;
   team: import("./types/index.js").ManhuntTeam;
+  freezeAvailable?: boolean;
 }
 
 export interface ManhuntReadyUpdatePayload {

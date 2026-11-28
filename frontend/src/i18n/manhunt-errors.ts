@@ -18,6 +18,21 @@ const localizedErrors: Record<string, TranslationKey> = {
   "Could not activate Smoke Bomb.": "manhunt.error.activateSmokeBomb",
   "Could not activate Ghost.": "manhunt.error.activateGhost",
   "Could not activate Freeze Decoy.": "manhunt.error.activateFreezeDecoy",
+  "Could not activate Freeze.": "manhunt.error.activateFreeze",
+  "Freeze is disabled until an approved range is configured.":
+    "manhunt.error.freezeUnavailable",
+  "Manhunt is not active.": "manhunt.error.gameNotActive",
+  "This player is not active in Manhunt.":
+    "manhunt.error.playerNotActive",
+  "Only hunters can use Freeze.": "manhunt.error.freezeAuthorization",
+  "Player is not participating in this Manhunt.":
+    "manhunt.error.notParticipating",
+  "A recent, accurate Hunter location is required to use Freeze.":
+    "manhunt.error.freezeLocation",
+  "A Freeze activation is already in progress.":
+    "manhunt.error.freezeOverlap",
+  "This Freeze activation request has already been used.":
+    "manhunt.error.freezeRequestUsed",
   "Could not send your catch response.": "manhunt.error.catchResponse",
   "The map could not be loaded.": "manhunt.error.mapLoad",
   "Turn on device location services and try again.":
