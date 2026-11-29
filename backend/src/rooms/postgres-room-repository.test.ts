@@ -5653,7 +5653,7 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
         fixture.roomId,
         secondMemberId,
         "connected",
-        "Second Overdue Member",
+        "Second Overdue",
       );
       const recoveryNow = new Date();
       const overdueDeadline = new Date(recoveryNow.getTime() - 1_000);
@@ -5825,7 +5825,7 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
         fixture.roomId,
         secondLegacyPlayerId,
         "connected",
-        "Legacy Manhunt Member",
+        "Legacy Manhunt",
       );
       const legacyPlayerIds = [fixture.hostPlayerId, secondLegacyPlayerId];
       const historicalBefore = await pool.query<{
