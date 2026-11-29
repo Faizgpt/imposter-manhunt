@@ -2031,7 +2031,34 @@ test(
       reconnectGracePeriodMs: 3_600_000,
     });
     assert.equal(runtimeB.readiness, "serving_ready");
-    assert.equal(recoveredRooms.listDisconnectedPlayerTimeouts().length, 6);
+    const sortTimeoutIdentities = (
+      left: { roomCode: RoomCode; playerId: PlayerId },
+      right: { roomCode: RoomCode; playerId: PlayerId },
+    ) =>
+      left.roomCode.localeCompare(right.roomCode)
+      || left.playerId.localeCompare(right.playerId);
+    const recoveredTimeoutIdentities = recoveredRooms
+      .listDisconnectedPlayerTimeouts()
+      .map(({ roomCode, playerId }) => ({ roomCode, playerId }))
+      .sort(sortTimeoutIdentities);
+    const expectedTimeoutIdentities = [
+      { roomCode: hostTimeoutRoom.room.code, playerId: hostTimeoutRoom.playerId },
+      { roomCode: hostTimeoutRoom.room.code, playerId: hostTimeoutGuest.playerId },
+      { roomCode: reconnectRoom.room.code, playerId: reconnectRoom.playerId },
+      { roomCode: reconnectRoom.room.code, playerId: reconnectPlayer.playerId },
+      { roomCode: generationRoom.room.code, playerId: generationRoom.playerId },
+      { roomCode: generationRoom.room.code, playerId: generationPlayer.playerId },
+      { roomCode: raceRoom.room.code, playerId: raceRoom.playerId },
+      { roomCode: raceRoom.room.code, playerId: racePlayer.playerId },
+      { roomCode: lastMemberRoom.room.code, playerId: lastMemberRoom.playerId },
+    ].sort(sortTimeoutIdentities);
+    assert.deepEqual(recoveredTimeoutIdentities, expectedTimeoutIdentities);
+    assert.equal(
+      recoveredTimeoutIdentities.some(
+        ({ roomCode }) => roomCode === expiredRoom.room.code,
+      ),
+      false,
+    );
     assert.equal(recoveredRooms.getPublicRoom(expiredRoom.room.code), undefined);
     assert.equal(
       (await adminPool.query(
