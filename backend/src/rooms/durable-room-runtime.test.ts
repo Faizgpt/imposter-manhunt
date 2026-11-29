@@ -24,6 +24,7 @@ import { PostgresRoomRepository } from "./postgres-room-repository.js";
 import type {
   CreatedRoomInfo,
   CreateRoomWithHostInput,
+  DueWaitingRoomExpiration,
   PrepareForRuntimeRecoveryInput,
   RecoverableWaitingRoom,
   RuntimeRecoverySummary,
@@ -157,6 +158,8 @@ class LifecycleTestRepository extends PostgresRoomRepository {
   prepareBarrier?: Promise<void>;
   onPrepare?: () => void;
   loadFailure?: Error;
+  expirationDiscoveryFailure?: Error;
+  onExpirationDiscovery?: () => void;
   recoveredRooms: RecoverableWaitingRoom[] = [];
   prepareCalls = 0;
   loadCalls = 0;
@@ -202,6 +205,16 @@ class LifecycleTestRepository extends PostgresRoomRepository {
     const expired = Math.min(limit, this.expiredRowsRemaining);
     this.expiredRowsRemaining -= expired;
     return expired;
+  }
+
+  override async listDueWaitingRoomExpirations(
+    _limit?: number,
+  ): Promise<DueWaitingRoomExpiration[]> {
+    this.onExpirationDiscovery?.();
+    if (this.expirationDiscoveryFailure) {
+      throw this.expirationDiscoveryFailure;
+    }
+    return [];
   }
 }
 
@@ -417,6 +430,64 @@ test("constructs resources before recovery and exposes commands only after recov
   assert.ok(services.commands instanceof RoomPersistenceCommands);
 
   await runtime.close();
+});
+
+test("expiration reporting stays static and contained when the runtime logger throws", async () => {
+  const events: string[] = [];
+  const pool = new LifecycleTestPool();
+  const lease = createLease(events);
+  const repository = new LifecycleTestRepository(pool);
+  repository.expirationDiscoveryFailure = new Error(
+    "database failure containing credential-secret",
+  );
+  const discoveryStarted = deferred<void>();
+  repository.onExpirationDiscovery = () => discoveryStarted.resolve();
+  let scheduledCleanup: (() => void) | undefined;
+  const runtime = new DurableRoomRuntime(
+    new RoomService(),
+    TEST_POOL_CONFIG,
+    createDependencies(events, pool, lease.lease, {
+      createRepository: () => repository,
+      scheduleExpirationCleanup: (callback) => {
+        scheduledCleanup = callback;
+        return () => {};
+      },
+    }),
+  );
+  await runtime.initialize();
+  await runtime.recover(RECOVERY_INPUT);
+
+  const originalConsoleError = console.error;
+  const logMessages: string[] = [];
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  console.error = (message?: unknown) => {
+    logMessages.push(String(message));
+    throw new Error("logger failure containing credential-secret");
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
+
+  try {
+    assert.ok(scheduledCleanup);
+    scheduledCleanup();
+    await discoveryStarted.promise;
+    await runtime.close();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    assert.equal(runtime.readiness, "closed");
+    assert.ok(events.includes("lease:release"));
+    assert.ok(events.includes("pool:close"));
+    assert.ok(logMessages.some((message) =>
+      message.includes("durable_room_expiration_discovery_failed")));
+    assert.equal(logMessages.some((message) =>
+      message.includes("credential-secret")), false);
+    assert.deepEqual(unhandledRejections, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandledRejection);
+    console.error = originalConsoleError;
+  }
 });
 
 test("recovery restores disconnected deadlines for the socket timeout owner", async () => {
@@ -1079,6 +1150,100 @@ test("shutdown returns after its drain deadline but retains the lease until admi
   await waitForRuntimeReadiness(runtime, "closed");
   assert.deepEqual(events.slice(-2), ["lease:release", "pool:close"]);
   assert.equal(runtime.isLeaseOwned, false);
+});
+
+test("delayed shutdown cleanup contains failures from its diagnostic logger", async () => {
+  const events: string[] = [];
+  const pool = new LifecycleTestPool();
+  const lease = createLease(events);
+  const repositoryStarted = deferred<void>();
+  const repositoryResult = deferred<CreatedRoomInfo>();
+  const poolCloseStarted = deferred<void>();
+  const failPoolClose = deferred<void>();
+  let createInput: CreateRoomWithHostInput | undefined;
+  const rooms = new RoomService(() => "DLOG" as RoomCode);
+  const runtime = new DurableRoomRuntime(
+    rooms,
+    TEST_POOL_CONFIG,
+    createDependencies(events, pool, lease.lease, {
+      shutdownDrainTimeoutMs: 5,
+      createCommands: (roomService, _repository, coordinator) =>
+        new RoomPersistenceCommands(
+          roomService,
+          {
+            async createRoomWithHost(input) {
+              createInput = input;
+              repositoryStarted.resolve();
+              return repositoryResult.promise;
+            },
+            async joinRoom() {
+              throw new Error("Unexpected join.");
+            },
+          },
+          coordinator,
+        ),
+      closePool: async (createdPool) => {
+        events.push("pool:close");
+        poolCloseStarted.resolve();
+        await failPoolClose.promise;
+        await createdPool.end();
+        const error = new Error(
+          "postgresql://cleanup-user:cleanup-password@private.example.test/secret-db",
+        );
+        error.name = "cleanup-user:cleanup-password";
+        throw error;
+      },
+    }),
+  );
+  await runtime.initialize();
+  const services = await runtime.recover(RECOVERY_INPUT);
+  const admittedOperation = services.commands.createRoom(
+    { nickname: "Delayed Logger" },
+    "delayed-logger-socket",
+  );
+  await repositoryStarted.promise;
+
+  const previousConsoleError = console.error;
+  const diagnostics: string[] = [];
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
+  console.error = (...values: unknown[]) => {
+    diagnostics.push(values.map(String).join(" "));
+    throw new Error("Logger failure.");
+  };
+  try {
+    const shutdown = runtime.close();
+    await assert.rejects(shutdown, /shutdown exceeded 5 milliseconds/);
+    assert.ok(createInput);
+    repositoryResult.resolve(createdInfo(createInput));
+    await admittedOperation;
+    await poolCloseStarted.promise;
+    failPoolClose.resolve();
+
+    await waitForNextEventLoopTurn();
+    await waitForNextEventLoopTurn();
+    await waitForRuntimeReadiness(runtime, "closed");
+    assert.equal(lease.releaseCalls, 1);
+    assert.equal(pool.endCalls, 1);
+    assert.deepEqual(events.slice(-2), ["lease:release", "pool:close"]);
+    assert.equal(diagnostics.length, 1);
+    assert.match(diagnostics[0] ?? "", /cleanup_failed/);
+    assert.doesNotMatch(
+      diagnostics.join("\n"),
+      /cleanup-user|cleanup-password|private\.example\.test|secret-db/,
+    );
+    assert.deepEqual(unhandledRejections, []);
+  } finally {
+    if (createInput !== undefined) {
+      repositoryResult.resolve(createdInfo(createInput));
+    }
+    failPoolClose.resolve();
+    console.error = previousConsoleError;
+    process.off("unhandledRejection", onUnhandledRejection);
+  }
 });
 
 test("shutdown during pending pool creation closes the pool without exposing commands", async () => {

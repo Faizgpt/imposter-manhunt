@@ -149,6 +149,11 @@ class ManualRuntime implements GameRuntime {
       (timer) => timer.dueAt === this.currentTime + delayMs,
     );
   }
+  countPendingTimersDueIn(delayMs: number): number {
+    return [...this.timers.values()].filter(
+      (timer) => timer.dueAt === this.currentTime + delayMs,
+    ).length;
+  }
   runCancelledCallbacks(): void {
     const callbacks = this.cancelledCallbacks.splice(0);
     for (const callback of callbacks) callback();
@@ -6343,15 +6348,24 @@ test("Freeze Decoy timers and source state clear on catch, departure, game end, 
   });
   const departedGame = activateFreezeGame(departed, [20, 40]);
   const departedHider = departedGame.runners[0]!;
+  const pendingDecoyDeadlineTimers = departed.runtime.countPendingTimersDueIn(
+    10_000,
+  );
   departed.service.activateFreezeDecoy(
     departed.roomCode,
     socketIdForPlayer(departed, departedHider),
     departedGame.session.id,
     "00000000-0000-4000-8000-000000000818",
   );
-  assert.equal(departed.runtime.hasPendingTimerDueIn(10_000), true);
+  assert.equal(
+    departed.runtime.countPendingTimersDueIn(10_000),
+    pendingDecoyDeadlineTimers + 1,
+  );
   removePlayer(departed, departedHider);
-  assert.equal(departed.runtime.hasPendingTimerDueIn(10_000), false);
+  assert.equal(
+    departed.runtime.countPendingTimersDueIn(10_000),
+    pendingDecoyDeadlineTimers,
+  );
   assert.deepEqual(
     departed.service.getResumeSnapshot(
       departed.roomCode,

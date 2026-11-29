@@ -111,6 +111,60 @@ test("capacity rejection retries with bounded backoff", async () => {
   await worker.drain();
 });
 
+test("throwing reconciliation reporters do not interrupt retries or leak rejections", async () => {
+  const clock = new FakeClock();
+  let blocked = true;
+  let attempts = 0;
+  const originalConsoleError = console.error;
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  console.error = () => {
+    throw new Error("logger failure containing secret credentials");
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
+
+  const worker = new RoomMutationReconciliationWorker({
+    isServingReady: () => true,
+    hasBlockedWork: () => blocked,
+    reconcile: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("database failure containing secret credentials");
+      }
+      blocked = false;
+      return true;
+    },
+    now: () => clock.nowMs,
+    scheduleTimeout: clock.scheduleTimeout,
+    report: () => {
+      throw new Error("reporter failure containing secret credentials");
+    },
+  });
+
+  try {
+    worker.request(ROOM_CODE);
+    await flushCallbacks();
+    await worker.drain();
+    assert.equal(attempts, 1);
+    assert.equal(worker.getDiagnostics().pendingRooms, 1);
+
+    clock.advance(250);
+    await flushCallbacks();
+    await worker.drain();
+    await flushCallbacks();
+
+    assert.equal(attempts, 2);
+    assert.equal(worker.getDiagnostics().trackedRooms, 0);
+    assert.deepEqual(unhandledRejections, []);
+  } finally {
+    worker.stop();
+    process.off("unhandledRejection", onUnhandledRejection);
+    console.error = originalConsoleError;
+  }
+});
+
 test("coalesces concurrent triggers for the same room", async () => {
   const clock = new FakeClock();
   let resolveAttempt!: () => void;

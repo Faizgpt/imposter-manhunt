@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { test, type TestContext } from "node:test";
 import {
   CLOCK_EVENTS,
@@ -50,6 +52,7 @@ import type {
 } from "@impostor/api";
 import { io as createSocketClient } from "socket.io-client";
 import type { Socket } from "socket.io-client";
+import { Client } from "pg";
 import type { Pool, PoolConfig } from "pg";
 import { createBackendServer } from "./server.js";
 import { createDurableBackendServer } from "./server.js";
@@ -83,6 +86,7 @@ import type { RoomRuntimeLease } from "./db/postgres.js";
 import type { GameSocketServer } from "./sockets/socket-types.js";
 
 type TestClient = Socket;
+type TestPool = Pool & EventEmitter;
 
 const TEST_CONFIG: BackendConfig = {
   port: 0,
@@ -131,13 +135,19 @@ class ServerTestRepository extends PostgresRoomRepository {
   }
 }
 
+function createTestPool(onEnd?: () => void): TestPool {
+  const pool = new EventEmitter() as TestPool;
+  pool.end = async () => {
+    onEnd?.();
+  };
+  return pool;
+}
+
 function createServerTestRuntimeDependencies(
   commands: RoomPersistenceCommands,
   overrides: Partial<DurableRoomRuntimeDependencies> = {},
 ): Partial<DurableRoomRuntimeDependencies> {
-  const pool = {
-    async end() {},
-  } as unknown as Pool;
+  const pool = createTestPool();
   const lease: RoomRuntimeLease = {
     fencingEpoch: "1",
     async checkOwnership() {},
@@ -152,7 +162,7 @@ function createServerTestRuntimeDependencies(
       new ServerTestRepository(createdPool),
     acquireLease: async () => lease,
     createCommands: () => commands,
-    closePool: async () => {},
+    closePool: (createdPool) => createdPool.end(),
     scheduleHealthChecks: () => () => {},
     scheduleReconciliationRetry: () => () => {},
     scheduleExpirationCleanup: () => () => {},
@@ -410,6 +420,7 @@ async function assertNoEventDuring<T>(
 
 test("normal server keeps room creation in memory without durable commands", async (t) => {
   const { server, url } = await createTestServer(t);
+  assert.equal(server.getReadiness().durableRuntimeReadiness, "disabled");
   const clients: TestClient[] = [];
   const host = await connectClient(url, clients);
   const created = await emitWithAck<CreateRoomResponse>(
@@ -423,6 +434,1024 @@ test("normal server keeps room creation in memory without durable commands", asy
   const room = server.roomService.getPublicRoom(created.data.room.code);
   assert.equal(room?.hostId, created.data.playerId);
   assert.equal(room?.players.length, 1);
+});
+
+test("normal in-memory startup errors retain their existing error details", async () => {
+  const server = createBackendServer({ ...TEST_CONFIG, port: -1 });
+  await assert.rejects(
+    server.listen(),
+    (error: unknown) => {
+      assert.ok(error instanceof RangeError);
+      assert.notEqual(error.message, "Durable backend operation failed.");
+      return true;
+    },
+  );
+  await server.close();
+});
+
+async function assertPoolConfigRejectedBeforeConstruction(
+  poolConfig: PoolConfig,
+): Promise<void> {
+  let poolConstructionCount = 0;
+  await assert.rejects(
+    createDurableBackendServer(TEST_CONFIG, {
+      poolConfig,
+      runtimeDependencies: {
+        createPool: () => {
+          poolConstructionCount += 1;
+          throw new Error("Pool construction should not be reached.");
+        },
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof TypeError);
+      return true;
+    },
+  );
+  assert.equal(poolConstructionCount, 0);
+}
+
+async function captureValidatedPoolConfig(
+  poolConfig: PoolConfig,
+): Promise<PoolConfig> {
+  let capturedConfig: PoolConfig | undefined;
+  await assert.rejects(
+    createDurableBackendServer(TEST_CONFIG, {
+      poolConfig,
+      runtimeDependencies: {
+        createPool: (validatedConfig) => {
+          capturedConfig = validatedConfig;
+          throw new Error("Stop after config validation.");
+        },
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof TypeError);
+      assert.equal(error.message, "Durable backend operation failed.");
+      assert.equal(Reflect.get(error, "phase"), "runtime_initialization");
+      assert.equal("cause" in error, false);
+      return true;
+    },
+  );
+  assert.ok(capturedConfig);
+  return capturedConfig;
+}
+
+function createConfiguredDurableClient(config: PoolConfig): Client {
+  const ClientConstructor = Reflect.get(config, "Client");
+  if (typeof ClientConstructor !== "function") {
+    assert.fail("Normalized config must install its isolated PostgreSQL client.");
+  }
+  return Reflect.construct(ClientConstructor, [config]);
+}
+
+async function requestClientPassword(
+  client: Client,
+): Promise<{ callbackCompleted: boolean; error?: Error }> {
+  let callbackCompleted = false;
+  const connection = new EventEmitter();
+  const result = new Promise<{ callbackCompleted: boolean; error?: Error }>(
+    (resolve) => {
+      let settled = false;
+      const finish = (error?: Error) => {
+        if (!settled) {
+          settled = true;
+          resolve({ callbackCompleted, error });
+        }
+      };
+      connection.once("error", finish);
+      Reflect.set(client, "connection", connection);
+      const getPassword = Reflect.get(client, "_getPassword");
+      assert.equal(typeof getPassword, "function");
+      Reflect.apply(getPassword as (...args: unknown[]) => void, client, [
+        () => {
+          callbackCompleted = true;
+          finish();
+        },
+      ]);
+    },
+  );
+  return result;
+}
+
+async function withTemporaryEnvironment<T>(
+  values: Readonly<Record<string, string>>,
+  action: () => Promise<T>,
+): Promise<T> {
+  const previous = new Map<string, string | undefined>();
+  for (const key of Object.keys(values)) {
+    previous.set(key, process.env[key]);
+  }
+  try {
+    for (const [key, value] of Object.entries(values)) {
+      process.env[key] = value;
+    }
+    return await action();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+function assertSanitizedDurableError(
+  error: unknown,
+  expectedPhase: string,
+): true {
+  assert.ok(error instanceof TypeError);
+  assert.equal(error.message, "Durable backend operation failed.");
+  assert.equal(Reflect.get(error, "phase"), expectedPhase);
+  assert.equal("cause" in error, false);
+  assert.equal("errors" in error, false);
+  return true;
+}
+
+test("durable factory rejects native-driver selection before pool construction", async () => {
+  await withTemporaryEnvironment({ NODE_PG_FORCE_NATIVE: "1" }, async () => {
+    let poolConstructionCount = 0;
+    await assert.rejects(
+      createDurableBackendServer(TEST_CONFIG, {
+        poolConfig: TEST_RUNTIME_POOL_CONFIG,
+        runtimeDependencies: {
+          createPool: () => {
+            poolConstructionCount += 1;
+            throw new Error("Pool construction must not be reached.");
+          },
+        },
+      }),
+      (error: unknown) => assertSanitizedDurableError(error, "native_driver"),
+    );
+    assert.equal(poolConstructionCount, 0);
+  });
+});
+
+test("durable factory rejects native mode selected before PostgreSQL module loading", () => {
+  const childScript = `
+    import { createRequire } from "node:module";
+    const require = createRequire(import.meta.url);
+    const Module = require("node:module");
+    const originalLoad = Module._load;
+    Module._load = function (request, parent, isMain) {
+      if (request === "pg-native") {
+        return class NativeDriverStub {};
+      }
+      return originalLoad.call(this, request, parent, isMain);
+    };
+    const { createDurableBackendServer } = await import("./src/server.ts");
+    delete process.env.NODE_PG_FORCE_NATIVE;
+    let poolConstructionCount = 0;
+    try {
+      await createDurableBackendServer(
+        { port: 0, allowedOrigins: ["*"], reconnectGracePeriodMs: 1000,
+          nodeEnv: "test", clientIpMode: "socket", trustProxyHops: 0,
+          requireHttps: false, guestProfiles: null,
+          manhuntFreezeRangeMeters: undefined, manhuntGhostUsesPerGame: undefined,
+          lateGameExposureDurations: null },
+        { poolConfig: { host: "127.0.0.1", database: "unused", user: "unused" },
+          runtimeDependencies: { createPool() {
+            poolConstructionCount += 1;
+            throw new Error("pool construction must not be reached");
+          } } }
+      );
+      process.exitCode = 2;
+    } catch (error) {
+      console.log(JSON.stringify({
+        name: error.name,
+        message: error.message,
+        phase: error.phase,
+        hasCause: "cause" in error,
+        poolConstructionCount
+      }));
+    }
+  `;
+  const child = spawnSync(
+    process.execPath,
+    ["--import", "tsx", "--input-type=module", "-e", childScript],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env, NODE_PG_FORCE_NATIVE: "1" },
+      encoding: "utf8",
+    },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  const result: unknown = JSON.parse(child.stdout.trim());
+  assert.deepEqual(result, {
+    name: "DurableBackendOperationError",
+    message: "Durable backend operation failed.",
+    phase: "native_driver",
+    hasCause: false,
+    poolConstructionCount: 0,
+  });
+});
+
+test("durable server rejects missing and incomplete explicit connection settings", async (t) => {
+  const invalidConfigs: Array<{ name: string; config: PoolConfig }> = [
+    { name: "missing configuration", config: {} },
+    { name: "missing host", config: { database: "db", user: "user" } },
+    { name: "missing database", config: { host: "db-host", user: "user" } },
+    { name: "missing user", config: { host: "db-host", database: "db" } },
+    {
+      name: "whitespace-only host",
+      config: { host: " ", database: "db", user: "user" },
+    },
+  ];
+
+  for (const { name, config } of invalidConfigs) {
+    await t.test(name, () => assertPoolConfigRejectedBeforeConstruction(config));
+  }
+});
+
+test("durable server rejects empty connection strings before pool construction", async (t) => {
+  for (const connectionString of ["", "  \t "]) {
+    await t.test(JSON.stringify(connectionString), () =>
+      assertPoolConfigRejectedBeforeConstruction({ connectionString }),
+    );
+  }
+});
+
+test("durable server rejects invalid PostgreSQL ports before pool construction", async (t) => {
+  const invalidPorts: unknown[] = [
+    0,
+    -1,
+    65_536,
+    5432.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    "5432",
+  ];
+  for (const port of invalidPorts) {
+    await t.test(String(port), () =>
+      assertPoolConfigRejectedBeforeConstruction({
+        host: "db-host",
+        database: "db",
+        user: "user",
+        port,
+      } as PoolConfig),
+    );
+  }
+
+  await t.test("invalid URI port", () =>
+    assertPoolConfigRejectedBeforeConstruction({
+      connectionString: "postgresql://user@db.example.test/db?port=5432invalid",
+    }),
+  );
+});
+
+test("durable server parses and accepts an explicit PostgreSQL connection string", async () => {
+  const poolConfig = await captureValidatedPoolConfig({
+    connectionString:
+      "postgresql://uri-user:uri-password@db.example.test/appdb",
+  });
+
+  assert.equal(poolConfig.connectionString, undefined);
+  assert.equal(poolConfig.host, "db.example.test");
+  assert.equal(poolConfig.database, "appdb");
+  assert.equal(poolConfig.user, "uri-user");
+  assert.equal(poolConfig.port, 5432);
+  assert.deepEqual(poolConfig.ssl, { rejectUnauthorized: true });
+  assert.equal(typeof poolConfig.password, "function");
+});
+
+test("durable server accepts explicit host, database, and user settings without ambient password fallback", async () => {
+  const poolConfig = await captureValidatedPoolConfig({
+    host: "db.example.test",
+    database: "appdb",
+    user: "service-user",
+    port: 55432,
+  });
+
+  assert.equal(poolConfig.host, "db.example.test");
+  assert.equal(poolConfig.database, "appdb");
+  assert.equal(poolConfig.user, "service-user");
+  assert.equal(poolConfig.port, 55432);
+  assert.deepEqual(poolConfig.ssl, { rejectUnauthorized: true });
+  assert.equal(poolConfig.sslnegotiation, "postgres");
+  assert.equal(poolConfig.connectionTimeoutMillis, 0);
+  const passwordProvider = poolConfig.password;
+  if (typeof passwordProvider !== "function") {
+    assert.fail("Missing passwords must use a fail-closed provider.");
+  }
+  await assert.rejects(
+    async () => passwordProvider(),
+    /requires an explicitly configured password/,
+  );
+});
+
+test("durable server accepts matching URI and explicit connection settings", async () => {
+  const poolConfig = await captureValidatedPoolConfig({
+    connectionString:
+      "postgresql://matching-user:matching-password@db.example.test/appdb?sslmode=verify-full",
+    host: "db.example.test",
+    database: "appdb",
+    user: "matching-user",
+    password: "matching-password",
+    port: 5432,
+    ssl: { rejectUnauthorized: true },
+    max: 3,
+  });
+
+  assert.equal(poolConfig.host, "db.example.test");
+  assert.equal(poolConfig.database, "appdb");
+  assert.equal(poolConfig.user, "matching-user");
+  assert.equal(poolConfig.max, 3);
+  assert.deepEqual(poolConfig.ssl, { rejectUnauthorized: true });
+});
+
+test("durable server accepts matching URI authority and query connection components", async () => {
+  const poolConfig = await captureValidatedPoolConfig({
+    connectionString:
+      "postgresql://uri-user:uri-password@db.example.test:5432/appdb"
+      + "?host=db.example.test&port=5432&user=uri-user"
+      + "&password=uri-password&database=appdb",
+  });
+  assert.equal(poolConfig.host, "db.example.test");
+  assert.equal(poolConfig.port, 5432);
+  assert.equal(poolConfig.user, "uri-user");
+  assert.equal(poolConfig.database, "appdb");
+});
+
+test("durable server rejects conflicting URI authority, path, and duplicate parameters", async (t) => {
+  const conflictingUris = [
+    {
+      name: "authority host and query host",
+      connectionString:
+        "postgresql://uri-user:uri-password@db.example.test/appdb?host=other.example.test",
+    },
+    {
+      name: "authority port and query port",
+      connectionString:
+        "postgresql://uri-user@db.example.test:5432/appdb?port=5433",
+    },
+    {
+      name: "authority username and query user",
+      connectionString:
+        "postgresql://uri-user@db.example.test/appdb?user=other-user",
+    },
+    {
+      name: "authority password and query password",
+      connectionString:
+        "postgresql://uri-user:uri-secret@db.example.test/appdb?password=other-secret",
+    },
+    {
+      name: "database path and query database",
+      connectionString:
+        "postgresql://uri-user@db.example.test/appdb?database=otherdb",
+    },
+    {
+      name: "duplicate connection parameter",
+      connectionString:
+        "postgresql://uri-user@db.example.test/appdb?host=first.example.test&host=second.example.test",
+    },
+    {
+      name: "duplicate parameter with case variation",
+      connectionString:
+        "postgresql://uri-user@db.example.test/appdb?user=first-user&USER=second-user",
+    },
+  ];
+
+  for (const { name, connectionString } of conflictingUris) {
+    await t.test(name, async () => {
+      let poolConstructionCount = 0;
+      await assert.rejects(
+        createDurableBackendServer(TEST_CONFIG, {
+          poolConfig: { connectionString },
+          runtimeDependencies: {
+            createPool: () => {
+              poolConstructionCount += 1;
+              throw new Error("Pool construction must not be reached.");
+            },
+          },
+        }),
+        (error: unknown) => {
+          assertSanitizedDurableError(error, "configuration");
+          assert.doesNotMatch(
+            error instanceof Error ? error.message : "",
+            /uri-user|uri-password|uri-secret|other-secret|db\.example\.test|other\.example\.test|appdb|otherdb/,
+          );
+          return true;
+        },
+      );
+      assert.equal(poolConstructionCount, 0);
+    });
+  }
+});
+
+test("durable server rejects conflicting URI and explicit connection fields generically", async (t) => {
+  const conflicts: Array<{ name: string; config: PoolConfig }> = [
+    {
+      name: "host",
+      config: {
+        connectionString: "postgresql://uri-user:uri-secret@db.example.test/appdb",
+        host: "other.example.test",
+      },
+    },
+    {
+      name: "database",
+      config: {
+        connectionString: "postgresql://uri-user:uri-secret@db.example.test/appdb",
+        database: "otherdb",
+      },
+    },
+    {
+      name: "user",
+      config: {
+        connectionString: "postgresql://uri-user:uri-secret@db.example.test/appdb",
+        user: "other-user",
+      },
+    },
+    {
+      name: "password",
+      config: {
+        connectionString: "postgresql://uri-user:uri-secret@db.example.test/appdb",
+        password: "other-secret",
+      },
+    },
+    {
+      name: "port",
+      config: {
+        connectionString: "postgresql://uri-user:uri-secret@db.example.test:5432/appdb",
+        port: 5433,
+      },
+    },
+    {
+      name: "SSL verification",
+      config: {
+        connectionString:
+          "postgresql://uri-user:uri-secret@db.example.test/appdb?sslmode=verify-full",
+        ssl: { rejectUnauthorized: false },
+      },
+    },
+    {
+      name: "SSL negotiation",
+      config: {
+        connectionString:
+          "postgresql://uri-user:uri-secret@db.example.test/appdb?sslnegotiation=postgres",
+        sslnegotiation: "direct",
+      },
+    },
+  ];
+
+  for (const { name, config } of conflicts) {
+    await t.test(name, async () => {
+      let poolConstructionCount = 0;
+      await assert.rejects(
+        createDurableBackendServer(TEST_CONFIG, {
+          poolConfig: config,
+          runtimeDependencies: {
+            createPool: () => {
+              poolConstructionCount += 1;
+              throw new Error("Pool construction should not be reached.");
+            },
+          },
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof TypeError);
+          assert.doesNotMatch(
+            error.message,
+            /uri-secret|other-secret|uri-user|other-user|db\.example\.test|other\.example\.test/,
+          );
+          return true;
+        },
+      );
+      assert.equal(poolConstructionCount, 0);
+    });
+  }
+});
+
+test("durable server isolates PostgreSQL connection settings from ambient environment", async () => {
+  const environment = {
+    PGHOST: "ambient.example.test",
+    PGHOSTADDR: "192.0.2.44",
+    PGPORT: "6543",
+    PGDATABASE: "ambient-db",
+    PGUSER: "ambient-user",
+    PGPASSWORD: "ambient-password",
+    PGSSLMODE: "disable",
+    PGSSLROOTCERT: "ambient-root.pem",
+    PGSERVICE: "ambient-service",
+    PGSERVICEFILE: "ambient-service-file",
+    PGOPTIONS: "-c search_path=ambient",
+    PGREPLICATION: "database",
+    PGCLIENT_ENCODING: "LATIN1",
+    PGBINARY: "true",
+    PGAPPNAME: "ambient-app",
+    PGCONNECT_TIMEOUT: "77",
+    PGSSLNEGOTIATION: "direct",
+    PGPASSFILE: "ambient-pgpass-file",
+  };
+
+  await withTemporaryEnvironment(environment, async () => {
+    const config = await captureValidatedPoolConfig({
+      connectionString: "postgresql://uri-user@db.example.test/appdb",
+    });
+    const client = createConfiguredDurableClient(config);
+    const connectionParameters = Reflect.get(client, "connectionParameters");
+
+    assert.equal(Reflect.get(connectionParameters, "host"), "db.example.test");
+    assert.equal(Reflect.get(connectionParameters, "port"), 5432);
+    assert.equal(Reflect.get(connectionParameters, "database"), "appdb");
+    assert.equal(Reflect.get(connectionParameters, "user"), "uri-user");
+    assert.equal(
+      Reflect.get(connectionParameters, "application_name"),
+      "imposter-durable-runtime",
+    );
+    assert.equal(Reflect.get(connectionParameters, "options"), " ");
+    assert.equal(Reflect.get(connectionParameters, "client_encoding"), "UTF8");
+    assert.equal(Reflect.get(connectionParameters, "replication"), "false");
+    assert.equal(Reflect.get(config, "binary"), false);
+    assert.equal(Reflect.get(client, "binary"), false);
+    assert.equal(Reflect.get(connectionParameters, "connect_timeout"), 0);
+    assert.equal(Reflect.get(connectionParameters, "sslnegotiation"), "postgres");
+    assert.deepEqual(Reflect.get(connectionParameters, "ssl"), {
+      rejectUnauthorized: true,
+    });
+  });
+});
+
+test("remote durable connections require verified TLS; loopback may use plaintext", async (t) => {
+  const insecureConfigs: Array<{ name: string; config: PoolConfig }> = [
+    {
+      name: "explicit TLS disabled",
+      config: {
+        host: "db.example.test",
+        database: "appdb",
+        user: "service-user",
+        ssl: false,
+      },
+    },
+    {
+      name: "certificate verification disabled",
+      config: {
+        host: "db.example.test",
+        database: "appdb",
+        user: "service-user",
+        ssl: { rejectUnauthorized: false },
+      },
+    },
+    ...["disable", "prefer", "no-verify"].map((sslmode) => ({
+      name: `URI sslmode=${sslmode}`,
+      config: {
+        connectionString:
+          `postgresql://service-user@db.example.test/appdb?sslmode=${sslmode}`,
+      },
+    })),
+  ];
+
+  for (const { name, config } of insecureConfigs) {
+    await t.test(name, () => assertPoolConfigRejectedBeforeConstruction(config));
+  }
+
+  const remoteConfig = await captureValidatedPoolConfig({
+    host: "10.20.30.40",
+    database: "appdb",
+    user: "service-user",
+  });
+  assert.deepEqual(remoteConfig.ssl, { rejectUnauthorized: true });
+
+  const loopbackConfig = await captureValidatedPoolConfig({
+    host: "127.0.0.2",
+    database: "appdb",
+    user: "service-user",
+    ssl: false,
+  });
+  assert.equal(loopbackConfig.ssl, false);
+
+  const ca = Buffer.from("test CA material");
+  const originalCa = [ca];
+  const originalSsl = { ca: originalCa, key: Buffer.from("test key") };
+  const tlsConfig = await captureValidatedPoolConfig({
+    host: "db.example.test",
+    database: "appdb",
+    user: "service-user",
+    ssl: originalSsl,
+  });
+  assert.equal(Reflect.get(originalSsl, "rejectUnauthorized"), undefined);
+  assert.strictEqual(originalSsl.ca, originalCa);
+  assert.notStrictEqual(tlsConfig.ssl, originalSsl);
+  assert.notStrictEqual(
+    typeof tlsConfig.ssl === "object" && tlsConfig.ssl !== null
+      ? tlsConfig.ssl.ca
+      : undefined,
+    originalCa,
+  );
+  assert.notStrictEqual(
+    typeof tlsConfig.ssl === "object" && tlsConfig.ssl !== null
+      ? tlsConfig.ssl.ca?.[0]
+      : undefined,
+    ca,
+  );
+  assert.deepEqual(
+    typeof tlsConfig.ssl === "object" && tlsConfig.ssl !== null
+      ? tlsConfig.ssl.ca?.[0]
+      : undefined,
+    ca,
+  );
+});
+
+test("durable TLS rejects nested transport and identity overrides before pool creation", async (t) => {
+  const unsafeOptions: Array<{ name: string; key: string; value: unknown }> = [
+    { name: "socket override", key: "socket", value: {} },
+    { name: "TLS host override", key: "host", value: "attacker.example.test" },
+    { name: "TLS port override", key: "port", value: 443 },
+    { name: "server name override", key: "servername", value: "attacker.example.test" },
+    { name: "path override", key: "path", value: "\\\\.\\pipe\\attacker" },
+    { name: "lookup override", key: "lookup", value: () => "127.0.0.1" },
+    {
+      name: "identity checker override",
+      key: "checkServerIdentity",
+      value: () => undefined,
+    },
+    { name: "PSK callback", key: "pskCallback", value: () => ({}) },
+    { name: "secure context override", key: "secureContext", value: {} },
+    { name: "session override", key: "session", value: Buffer.from("session") },
+    { name: "certificate verification disabled", key: "rejectUnauthorized", value: false },
+  ];
+
+  for (const { name, key, value } of unsafeOptions) {
+    await t.test(name, () => assertPoolConfigRejectedBeforeConstruction({
+      host: "db.example.test",
+      database: "appdb",
+      user: "service-user",
+      ssl: { [key]: value },
+    } as PoolConfig));
+  }
+
+  await t.test("URI-derived unverified SSL mode", () =>
+    assertPoolConfigRejectedBeforeConstruction({
+      connectionString:
+        "postgresql://service-user@db.example.test/appdb"
+        + "?sslmode=prefer&uselibpqcompat=true",
+    }),
+  );
+  await t.test("loopback cannot disable certificate verification", () =>
+    assertPoolConfigRejectedBeforeConstruction({
+      host: "127.0.0.1",
+      database: "appdb",
+      user: "service-user",
+      ssl: { rejectUnauthorized: false },
+    }),
+  );
+  await t.test("URI-derived loopback mode cannot disable certificate verification", () =>
+    assertPoolConfigRejectedBeforeConstruction({
+      connectionString:
+        "postgresql://service-user@127.0.0.1/appdb"
+        + "?sslmode=no-verify",
+    }),
+  );
+});
+
+test("durable TLS preserves supported CA and client certificate settings", async () => {
+  const ca = Buffer.from("test CA");
+  const cert = Buffer.from("test client certificate");
+  const key = Buffer.from("test client key");
+  const crl = Buffer.from("test CRL");
+  const tlsConfig = await captureValidatedPoolConfig({
+    host: "db.example.test",
+    database: "appdb",
+    user: "service-user",
+    ssl: { ca, cert, key, crl },
+  });
+  assert.deepEqual(tlsConfig.ssl, {
+    ca,
+    cert,
+    key,
+    crl,
+    rejectUnauthorized: true,
+  });
+
+  const pfx = Buffer.from("test client PKCS#12");
+  const pfxConfig = await captureValidatedPoolConfig({
+    host: "db.example.test",
+    database: "appdb",
+    user: "service-user",
+    ssl: { pfx, passphrase: "test passphrase" },
+  });
+  assert.deepEqual(pfxConfig.ssl, {
+    pfx,
+    passphrase: "test passphrase",
+    rejectUnauthorized: true,
+  });
+});
+
+test("durable password providers prevent PGPASSWORD and pgpass fallback and redact errors", async () => {
+  await withTemporaryEnvironment(
+    { PGPASSWORD: "ambient-password", PGPASSFILE: "fake-pgpass-file" },
+    async () => {
+      const missingPasswordConfig = await captureValidatedPoolConfig({
+        host: "db.example.test",
+        database: "appdb",
+        user: "service-user",
+      });
+      const missingPasswordResult = await requestClientPassword(
+        createConfiguredDurableClient(missingPasswordConfig),
+      );
+      assert.equal(missingPasswordResult.callbackCompleted, false);
+      assert.equal(
+        missingPasswordResult.error?.message,
+        "PostgreSQL password authentication requires an explicitly configured password.",
+      );
+
+      const config = await captureValidatedPoolConfig({
+        host: "db.example.test",
+        database: "appdb",
+        user: "service-user",
+        password: async () => {
+          throw new Error("password-secret-from-callback");
+        },
+      });
+      const callbackResult = await requestClientPassword(
+        createConfiguredDurableClient(config),
+      );
+      assert.equal(callbackResult.callbackCompleted, false);
+      assert.equal(callbackResult.error?.message, "PostgreSQL password provider failed.");
+      assert.equal(
+        callbackResult.error === undefined || "cause" in callbackResult.error,
+        false,
+      );
+      assert.doesNotMatch(
+        callbackResult.error?.message ?? "",
+        /password-secret-from-callback|ambient-password/,
+      );
+    },
+  );
+});
+
+test("normalized TLS settings do not mutate caller-owned SSL objects", async () => {
+  const ssl = {
+    ca: [Buffer.from("original CA")],
+    rejectUnauthorized: true,
+  };
+  const originalCa = ssl.ca;
+  const originalCertificate = ssl.ca[0];
+  const normalized = await captureValidatedPoolConfig({
+    host: "db.example.test",
+    database: "appdb",
+    user: "service-user",
+    ssl,
+  });
+
+  assert.strictEqual(ssl.ca, originalCa);
+  assert.strictEqual(ssl.ca[0], originalCertificate);
+  assert.notStrictEqual(normalized.ssl, ssl);
+  assert.notStrictEqual(
+    typeof normalized.ssl === "object" && normalized.ssl !== null
+      ? normalized.ssl.ca
+      : undefined,
+    ssl.ca,
+  );
+});
+
+test("durable connection validation errors do not reveal connection credentials", async () => {
+  let poolConstructionCount = 0;
+  await assert.rejects(
+    createDurableBackendServer(TEST_CONFIG, {
+      poolConfig: {
+        connectionString:
+          "postgresql://private-user:private-password@/private-database",
+      },
+      runtimeDependencies: {
+        createPool: () => {
+          poolConstructionCount += 1;
+          throw new Error("Pool construction should not be reached.");
+        },
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof TypeError);
+      assert.doesNotMatch(error.message, /private-user|private-password|private-database/);
+      assert.equal("cause" in error, false);
+      return true;
+    },
+  );
+  assert.equal(poolConstructionCount, 0);
+});
+
+test("durable factory rejects unsupported pool callbacks and transport hooks before pool construction", async (t) => {
+  let loggerCalls = 0;
+  const callback = () => {
+    loggerCalls += 1;
+  };
+  const cases: Array<{ name: string; poolConfig: PoolConfig }> = [
+    {
+      name: "custom logger",
+      poolConfig: { ...TEST_RUNTIME_POOL_CONFIG, log: callback },
+    },
+    {
+      name: "connection callback",
+      poolConfig: { ...TEST_RUNTIME_POOL_CONFIG, onConnect: callback },
+    },
+    {
+      name: "verification callback",
+      poolConfig: {
+        ...TEST_RUNTIME_POOL_CONFIG,
+        verify: (_client, done) => done(),
+      },
+    },
+    {
+      name: "stream override",
+      poolConfig: {
+        ...TEST_RUNTIME_POOL_CONFIG,
+        stream: () => {
+          throw new Error("Stream override should not be called.");
+        },
+      },
+    },
+    {
+      name: "connection override",
+      poolConfig: {
+        ...TEST_RUNTIME_POOL_CONFIG,
+        connection: { stream: "unsafe" },
+      } as PoolConfig,
+    },
+    {
+      name: "custom Promise constructor",
+      poolConfig: {
+        ...TEST_RUNTIME_POOL_CONFIG,
+        Promise: class TestPromise<T> extends Promise<T> {},
+      },
+    },
+    {
+      name: "URI-provided logger",
+      poolConfig: {
+        connectionString: "postgresql://user:password@127.0.0.1/database?log=unsafe",
+      },
+    },
+    {
+      name: "URI-provided stream override",
+      poolConfig: {
+        connectionString: "postgresql://user:password@127.0.0.1/database?stream=unsafe",
+      },
+    },
+    {
+      name: "URI-provided connection override",
+      poolConfig: {
+        connectionString: "postgresql://user:password@127.0.0.1/database?connection=unsafe",
+      },
+    },
+  ];
+
+  for (const { name, poolConfig } of cases) {
+    await t.test(name, async () => {
+      let poolConstructionCount = 0;
+      await assert.rejects(
+        createDurableBackendServer(TEST_CONFIG, {
+          poolConfig,
+          runtimeDependencies: {
+            createPool: () => {
+              poolConstructionCount += 1;
+              return createTestPool();
+            },
+          },
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof TypeError);
+          assert.equal("cause" in error, false);
+          assert.doesNotMatch(error.message, /password|unsafe/);
+          return true;
+        },
+      );
+      assert.equal(poolConstructionCount, 0);
+    });
+  }
+  assert.equal(loggerCalls, 0);
+});
+
+test("durable asynchronous pool errors are sanitized and close the runtime", async (t) => {
+  const rooms = new RoomService();
+  const commands = new RoomPersistenceCommands(
+    rooms,
+    {
+      async createRoomWithHost() {
+        throw new Error("Unexpected room creation.");
+      },
+      async joinRoom() {
+        throw new Error("Unexpected room join.");
+      },
+    },
+    new RoomPersistenceCoordinator(),
+  );
+  let poolEndCount = 0;
+  const pool = createTestPool(() => {
+    poolEndCount += 1;
+  });
+  const server = await createDurableBackendServer(TEST_CONFIG, {
+    poolConfig: TEST_RUNTIME_POOL_CONFIG,
+    roomService: rooms,
+    runtimeDependencies: createServerTestRuntimeDependencies(commands, {
+      createPool: () => pool,
+      createRepository: (createdPool) => {
+        assert.equal(pool.listenerCount("error"), 1);
+        return new ServerTestRepository(createdPool);
+      },
+    }),
+  });
+  t.after(() => server.close());
+  const address = await server.listen();
+  assert.equal(server.getReadiness().acceptingTraffic, true);
+
+  const previousConsoleError = console.error;
+  const diagnostics: string[] = [];
+  console.error = (...values: unknown[]) => {
+    diagnostics.push(values.map(String).join(" "));
+  };
+  try {
+    assert.doesNotThrow(() => {
+      pool.emit(
+        "error",
+        new Error(
+          "postgresql://idle-user:idle-password@private.example.test/secret-db",
+        ),
+      );
+      pool.emit(
+        "error",
+        new Error(
+          "postgresql://second-user:second-password@private.example.test/secret-db",
+        ),
+      );
+    });
+    assert.equal(server.getReadiness().acceptingTraffic, false);
+    await server.close();
+  } finally {
+    console.error = previousConsoleError;
+  }
+
+  assert.equal(poolEndCount, 1);
+  assert.equal(diagnostics.length, 2);
+  assert.match(diagnostics[0] ?? "", /durable_postgres_pool_error/);
+  assert.doesNotMatch(
+    diagnostics.join("\n"),
+    /idle-user|idle-password|second-user|second-password|private\.example\.test|secret-db/,
+  );
+});
+
+test("pool errors during durable initialization fail startup and close resources", async () => {
+  const rooms = new RoomService();
+  const commands = new RoomPersistenceCommands(
+    rooms,
+    {
+      async createRoomWithHost() {
+        throw new Error("Unexpected room creation.");
+      },
+      async joinRoom() {
+        throw new Error("Unexpected room join.");
+      },
+    },
+    new RoomPersistenceCoordinator(),
+  );
+  const events: string[] = [];
+  const pool = createTestPool();
+  const lease: RoomRuntimeLease = {
+    fencingEpoch: "1",
+    async checkOwnership() {},
+    onLost() {
+      return () => {};
+    },
+    async release() {
+      events.push("lease-release");
+    },
+  };
+  await assert.rejects(
+    createDurableBackendServer(TEST_CONFIG, {
+      poolConfig: TEST_RUNTIME_POOL_CONFIG,
+      roomService: rooms,
+      runtimeDependencies: createServerTestRuntimeDependencies(commands, {
+        createPool: () => pool,
+        acquireLease: async () => {
+          pool.emit(
+            "error",
+            new Error(
+              "postgresql://startup-user:startup-password@private.example.test/secret-db",
+            ),
+          );
+          return lease;
+        },
+        closePool: async (createdPool) => {
+          events.push("pool-close");
+          await createdPool.end();
+        },
+      }),
+    }),
+    (error: unknown) => {
+      assert.equal(
+        error instanceof Error && "phase" in error
+          ? error.phase
+          : undefined,
+        "runtime_initialization",
+      );
+      assert.doesNotMatch(
+        error instanceof Error ? error.message : String(error),
+        /startup-user|startup-password|private\.example\.test|secret-db/,
+      );
+      assert.equal(error instanceof Error && "cause" in error, false);
+      return true;
+    },
+  );
+  assert.deepEqual(events, ["lease-release", "pool-close"]);
 });
 
 test("durable server is returned only after lease and waiting-room recovery", async (t) => {
@@ -440,7 +1469,7 @@ test("durable server is returned only after lease and waiting-room recovery", as
     },
     new RoomPersistenceCoordinator(),
   );
-  const pool = { async end() {} } as unknown as Pool;
+  const pool = createTestPool();
   const recoveryStarted = deferred<void>();
   const finishRecovery = deferred<void>();
   class DelayedRecoveryRepository extends ServerTestRepository {
@@ -550,8 +1579,7 @@ test("durable server is returned only after lease and waiting-room recovery", as
 
 test("durable startup failure rejects and cleans its partially initialized resources", async () => {
   const events: string[] = [];
-  const pool = { async end() {} } as unknown as Pool;
-  const leaseFailure = new Error("test lease acquisition failure");
+  const pool = createTestPool();
   await assert.rejects(
     createDurableBackendServer(TEST_CONFIG, {
       poolConfig: TEST_RUNTIME_POOL_CONFIG,
@@ -565,11 +1593,16 @@ test("durable startup failure rejects and cleans its partially initialized resou
         },
         acquireLease: async () => {
           events.push("lease-acquire");
-          throw leaseFailure;
+          throw new Error(
+            "postgresql://lease-user:lease-password@private.example.test/secret-db",
+          );
         },
       },
     }),
-    (error: unknown) => error === leaseFailure,
+    (error: unknown) => assertSanitizedDurableError(
+      error,
+      "runtime_initialization",
+    ),
   );
   assert.deepEqual(events, ["pool-create", "lease-acquire", "pool-close"]);
 
@@ -608,10 +1641,166 @@ test("durable startup failure rejects and cleans its partially initialized resou
         },
       },
     }),
-    /test room recovery failure/,
+    (error: unknown) => assertSanitizedDurableError(error, "room_recovery"),
   );
   assert.ok(events.indexOf("recovery-failed") < events.indexOf("lease-release"));
   assert.ok(events.indexOf("lease-release") < events.indexOf("pool-close"));
+});
+
+test("durable startup sanitizes pool, database, and cleanup failures", async (t) => {
+  const poolError = new AggregateError(
+    [
+      new Error("postgresql://pool-user:pool-password@pool.example.test/pool-db"),
+      new Error("nested token pool-token"),
+    ],
+    "Pool failed with pool-password",
+    { cause: new Error("pool-user:pool-password") },
+  );
+  await t.test("pool construction failure", async () => {
+    await assert.rejects(
+      createDurableBackendServer(TEST_CONFIG, {
+        poolConfig: TEST_RUNTIME_POOL_CONFIG,
+        runtimeDependencies: {
+          createPool: () => {
+            throw poolError;
+          },
+        },
+      }),
+      (error: unknown) => assertSanitizedDurableError(
+        error,
+        "runtime_initialization",
+      ),
+    );
+  });
+
+  const pool = createTestPool();
+  const databaseError = new AggregateError(
+    [
+      new Error("postgresql://db-user:db-password@db.example.test/private"),
+      new Error("nested credential db-token"),
+    ],
+    "database initialization failed",
+    { cause: new Error("db-password") },
+  );
+  await t.test("runtime database initialization failure", async () => {
+    const events: string[] = [];
+    await assert.rejects(
+      createDurableBackendServer(TEST_CONFIG, {
+        poolConfig: TEST_RUNTIME_POOL_CONFIG,
+        runtimeDependencies: {
+          createPool: () => pool,
+          acquireLease: async () => {
+            events.push("database-operation");
+            throw databaseError;
+          },
+          closePool: async () => {
+            events.push("pool-close");
+          },
+        },
+      }),
+      (error: unknown) => assertSanitizedDurableError(
+        error,
+        "runtime_initialization",
+      ),
+    );
+    assert.deepEqual(events, ["database-operation", "pool-close"]);
+  });
+
+  await t.test("cleanup failure with nested aggregate causes", async () => {
+    const cleanupError = new AggregateError(
+      [
+        new Error("postgresql://cleanup-user:cleanup-password@host/db"),
+        new Error("cleanup token cleanup-token"),
+      ],
+      "cleanup failed",
+      { cause: new Error("cleanup-password") },
+    );
+    await assert.rejects(
+      createDurableBackendServer(TEST_CONFIG, {
+        poolConfig: TEST_RUNTIME_POOL_CONFIG,
+        runtimeDependencies: {
+          createPool: () => pool,
+          acquireLease: async () => {
+            throw databaseError;
+          },
+          closePool: async () => {
+            throw cleanupError;
+          },
+        },
+      }),
+      (error: unknown) => assertSanitizedDurableError(error, "startup_cleanup"),
+    );
+  });
+});
+
+test("durable listen and shutdown errors do not retain raw or aggregate causes", async (t) => {
+  const rooms = new RoomService();
+  const commands = new RoomPersistenceCommands(
+    rooms,
+    {
+      async createRoomWithHost() {
+        throw new Error("Unexpected room creation.");
+      },
+      async joinRoom() {
+        throw new Error("Unexpected room join.");
+      },
+    },
+    new RoomPersistenceCoordinator(),
+  );
+  const pool = createTestPool();
+  const lease: RoomRuntimeLease = {
+    fencingEpoch: "12",
+    async checkOwnership() {},
+    onLost() {
+      return () => {};
+    },
+    async release() {},
+  };
+  const cleanupFailure = new AggregateError(
+    [
+      new Error("postgresql://close-user:close-password@host/private"),
+      new Error("nested close-token"),
+    ],
+    "close failed with close-password",
+    { cause: new Error("close-user:close-password") },
+  );
+  const makeDependencies = (): Partial<DurableRoomRuntimeDependencies> =>
+    createServerTestRuntimeDependencies(commands, {
+      createPool: () => pool,
+      createRepository: (createdPool) => new ServerTestRepository(createdPool),
+      acquireLease: async () => lease,
+      closePool: async () => {
+        throw cleanupFailure;
+      },
+      scheduleExpirationCleanup: () => () => {},
+    });
+
+  await t.test("listen failure followed by cleanup failure", async () => {
+    const server = await createDurableBackendServer(
+      { ...TEST_CONFIG, port: -1 },
+      {
+        poolConfig: TEST_RUNTIME_POOL_CONFIG,
+        roomService: rooms,
+        runtimeDependencies: makeDependencies(),
+      },
+    );
+    await assert.rejects(
+      server.listen(),
+      (error: unknown) => assertSanitizedDurableError(error, "listen_cleanup"),
+    );
+  });
+
+  await t.test("shutdown failure", async () => {
+    const server = await createDurableBackendServer(TEST_CONFIG, {
+      poolConfig: TEST_RUNTIME_POOL_CONFIG,
+      roomService: rooms,
+      runtimeDependencies: makeDependencies(),
+    });
+    await assert.rejects(
+      server.close(),
+      (error: unknown) => assertSanitizedDurableError(error, "shutdown"),
+    );
+  });
 });
 
 test("lease loss makes the durable server unready and disconnects gameplay clients", async (t) => {
@@ -732,7 +1921,7 @@ test("durable shutdown is shared, stops admission, drains writes, then releases 
     },
     coordinator,
   );
-  const pool = { async end() {} } as unknown as Pool;
+  const pool = createTestPool();
   const lease: RoomRuntimeLease = {
     fencingEpoch: "3",
     async checkOwnership() {},

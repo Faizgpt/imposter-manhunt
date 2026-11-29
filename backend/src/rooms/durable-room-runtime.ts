@@ -17,6 +17,9 @@ import {
   DurableRoomExpirationWorker,
 } from "./durable-room-expiration-worker.js";
 import type {
+  DurableRoomExpirationFailure,
+} from "./durable-room-expiration-worker.js";
+import type {
   DurableRoomExpirationDiagnostics,
 } from "./durable-room-expiration-worker.js";
 import { MAX_ROOM_EXPIRATION_BATCH_SIZE } from "./postgres-room-repository.js";
@@ -73,6 +76,36 @@ export interface DurableRoomRuntimeDependencies {
 
 const ROOM_RUNTIME_HEALTH_CHECK_INTERVAL_MS = 5_000;
 const ROOM_RUNTIME_SHUTDOWN_DRAIN_TIMEOUT_MS = 30_000;
+
+function reportDelayedShutdownCleanupFailure(): void {
+  try {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        event: "durable_runtime_delayed_shutdown_cleanup_failed",
+        error: "cleanup_failed",
+      }),
+    );
+  } catch {
+    // Keep a logger failure from rejecting the detached cleanup handler.
+  }
+}
+
+function reportBackgroundFailure(
+  event: string,
+  level: "info" | "error" = "error",
+): void {
+  try {
+    const message = JSON.stringify({ level, event });
+    if (level === "info") {
+      console.info(message);
+    } else {
+      console.error(message);
+    }
+  } catch {
+    // Keep logger failures from escaping detached background work.
+  }
+}
 
 class RoomRuntimeShutdownTimeoutError extends Error {
   constructor(timeoutMs: number) {
@@ -324,19 +357,10 @@ export class DurableRoomRuntime {
       },
       now: () => Date.now(),
       scheduleTimeout: this.dependencies.scheduleReconciliationRetry,
-      report: (event, roomCode, attempt, error) => {
-        console.error(
-          JSON.stringify({
-            level: event === "started" ? "info" : "error",
-            event: `deferred_room_reconciliation_${event}`,
-            roomCode,
-            attempt,
-            ...(error instanceof Error
-              ? { error: error.name }
-              : error === undefined
-                ? {}
-                : { error: "unknown" }),
-          }),
+      report: (event) => {
+        reportBackgroundFailure(
+          `deferred_room_reconciliation_${event}`,
+          event === "started" ? "info" : "error",
         );
       },
     });
@@ -364,15 +388,8 @@ export class DurableRoomRuntime {
         }
         return commands.completeExpiredRoomCleanup(expired);
       },
-      reportFailure: (error, roomCode) => {
-        console.error(
-          JSON.stringify({
-            level: "error",
-            event: "durable_room_expiration_failed",
-            ...(roomCode ? { roomCode } : {}),
-            error: error instanceof Error ? error.name : "unknown",
-          }),
-        );
+      reportFailure: (failure: DurableRoomExpirationFailure) => {
+        reportBackgroundFailure(`durable_room_expiration_${failure}`);
       },
     });
     this.removeDeferredMutationBlockedListener =
@@ -516,18 +533,7 @@ export class DurableRoomRuntime {
       await Promise.race([cleanup, timeout]);
     } catch (error) {
       if (error instanceof RoomRuntimeShutdownTimeoutError) {
-        void cleanup.catch((cleanupError: unknown) => {
-          console.error(
-            JSON.stringify({
-              level: "error",
-              event: "durable_runtime_delayed_shutdown_cleanup_failed",
-              error:
-                cleanupError instanceof Error
-                  ? cleanupError.name
-                  : "unknown",
-            }),
-          );
-        });
+        void cleanup.catch(reportDelayedShutdownCleanupFailure);
       }
       throw error;
     } finally {

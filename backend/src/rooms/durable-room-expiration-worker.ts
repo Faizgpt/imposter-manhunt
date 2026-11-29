@@ -9,6 +9,13 @@ import type {
 
 const EXPIRATION_RETRY_DELAY_MS = 30_000;
 
+export type DurableRoomExpirationFailure =
+  | "discovery_failed"
+  | "expiration_failed"
+  | "cleanup_failed"
+  | "worker_failed"
+  | "retry_scheduling_failed";
+
 export interface DurableRoomExpirationWorkerDependencies {
   readonly scheduleTimeout: (
     callback: () => void,
@@ -23,7 +30,7 @@ export interface DurableRoomExpirationWorkerDependencies {
   ) => Promise<ExpiredWaitingRoom | undefined>;
   readonly completeCleanup: (expired: ExpiredWaitingRoom) => Promise<boolean>;
   readonly reportFailure: (
-    error: unknown,
+    failure: DurableRoomExpirationFailure,
     roomCode?: RoomCode,
   ) => void;
 }
@@ -106,10 +113,16 @@ export class DurableRoomExpirationWorker {
         this.inFlight = undefined;
       }
       if (!this.stopped) {
-        this.schedule(this.intervalMs);
+        try {
+          this.schedule(this.intervalMs);
+        } catch {
+          this.reportFailure("retry_scheduling_failed");
+        }
       }
     };
-    void operation.then(clearInFlight, clearInFlight);
+    void operation.then(clearInFlight, clearInFlight).catch(() => {
+      this.reportFailure("worker_failed");
+    });
     return operation;
   }
 
@@ -127,8 +140,8 @@ export class DurableRoomExpirationWorker {
     }
     this.timerCancel = this.dependencies.scheduleTimeout(() => {
       this.timerCancel = undefined;
-      void this.runNow().catch((error: unknown) => {
-        this.dependencies.reportFailure(error);
+      void this.runNow().catch(() => {
+        this.reportFailure("worker_failed");
       });
     }, delayMs);
   }
@@ -147,8 +160,8 @@ export class DurableRoomExpirationWorker {
           if (await this.dependencies.completeCleanup(expired)) {
             this.pendingCleanup.delete(key);
           }
-        } catch (error) {
-          this.dependencies.reportFailure(error, expired.roomCode);
+        } catch {
+          this.reportFailure("cleanup_failed", expired.roomCode);
         }
       }
       return;
@@ -158,8 +171,8 @@ export class DurableRoomExpirationWorker {
       let candidates: DueWaitingRoomExpiration[];
       try {
         candidates = await this.dependencies.listDue(this.batchSize);
-      } catch (error) {
-        this.dependencies.reportFailure(error);
+      } catch {
+        this.reportFailure("discovery_failed");
         return;
       }
       if (candidates.length > this.batchSize) {
@@ -174,23 +187,44 @@ export class DurableRoomExpirationWorker {
       if (this.stopped || !this.dependencies.isServingReady()) {
         return;
       }
+      let expired: ExpiredWaitingRoom | undefined;
       try {
-        const expired = await this.dependencies.expire(candidate);
-        this.pendingCandidates.delete(key);
-        if (!expired) {
-          continue;
-        }
-        const cleanupKey = expiredKey(expired);
-        this.pendingCleanup.set(cleanupKey, expired);
-        if (this.stopped || !this.dependencies.isServingReady()) {
-          return;
-        }
+        expired = await this.dependencies.expire(candidate);
+      } catch {
+        this.reportFailure("expiration_failed", candidate.roomCode);
+        return;
+      }
+      this.pendingCandidates.delete(key);
+      if (!expired) {
+        continue;
+      }
+      const cleanupKey = expiredKey(expired);
+      this.pendingCleanup.set(cleanupKey, expired);
+      if (this.stopped || !this.dependencies.isServingReady()) {
+        return;
+      }
+      try {
         if (await this.dependencies.completeCleanup(expired)) {
           this.pendingCleanup.delete(cleanupKey);
         }
-      } catch (error) {
-        this.dependencies.reportFailure(error, candidate.roomCode);
+      } catch {
+        this.reportFailure("cleanup_failed", candidate.roomCode);
         return;
+      }
+    }
+  }
+
+  private reportFailure(
+    failure: DurableRoomExpirationFailure,
+    roomCode?: RoomCode,
+  ): void {
+    try {
+      this.dependencies.reportFailure(failure, roomCode);
+    } catch {
+      try {
+        console.error("Durable room expiration background operation failed.");
+      } catch {
+        // A logger failure must not escape a detached worker callback.
       }
     }
   }

@@ -19,7 +19,6 @@ export interface RoomMutationReconciliationWorkerDependencies {
     event: "started" | "retry_scheduled" | "exhausted" | "failed",
     roomCode: RoomCode,
     attempt: number,
-    error?: unknown,
   ) => void;
 }
 
@@ -73,9 +72,7 @@ export class RoomMutationReconciliationWorker {
     let job = this.jobs.get(roomCode);
     if (!job) {
       if (this.jobs.size >= MAX_TRACKED_RECONCILIATIONS) {
-        this.report("failed", roomCode, 0, new Error(
-          "Room reconciliation tracking capacity has been reached.",
-        ));
+        this.report("failed", roomCode, 0);
         return;
       }
       job = {
@@ -182,8 +179,8 @@ export class RoomMutationReconciliationWorker {
             this.jobs.delete(job.roomCode);
           }
         },
-        (error: unknown) => {
-          this.report("failed", job.roomCode, job.attempts, error);
+        () => {
+          this.report("failed", job.roomCode, job.attempts);
         },
       )
       .finally(() => {
@@ -197,8 +194,8 @@ export class RoomMutationReconciliationWorker {
         let stillBlocked = true;
         try {
           stillBlocked = this.dependencies.hasBlockedWork(job.roomCode);
-        } catch (error) {
-          this.report("failed", job.roomCode, job.attempts, error);
+        } catch {
+          this.report("failed", job.roomCode, job.attempts);
         }
         if (!stillBlocked) {
           this.jobs.delete(job.roomCode);
@@ -214,8 +211,8 @@ export class RoomMutationReconciliationWorker {
       });
 
     this.activeRuns.add(run);
-    void run.catch((error: unknown) => {
-      this.report("failed", job.roomCode, job.attempts, error);
+    void run.catch(() => {
+      this.report("failed", job.roomCode, job.attempts);
     });
   }
 
@@ -234,11 +231,11 @@ export class RoomMutationReconciliationWorker {
         },
         Math.max(0, nextAttemptAt - now),
       );
-    } catch (error) {
+    } catch {
       this.retryTimer = undefined;
       this.retryTimerAt = undefined;
       for (const job of this.jobs.values()) {
-        this.report("failed", job.roomCode, job.attempts, error);
+        this.report("failed", job.roomCode, job.attempts);
       }
     }
   }
@@ -262,12 +259,15 @@ export class RoomMutationReconciliationWorker {
     event: "started" | "retry_scheduled" | "exhausted" | "failed",
     roomCode: RoomCode,
     attempt: number,
-    error?: unknown,
   ): void {
     try {
-      this.dependencies.report(event, roomCode, attempt, error);
-    } catch (reportError) {
-      console.error("Could not report room reconciliation state.", reportError);
+      this.dependencies.report(event, roomCode, attempt);
+    } catch {
+      try {
+        console.error("Room reconciliation background operation failed.");
+      } catch {
+        // A logger failure must not escape a detached worker callback.
+      }
     }
   }
 }

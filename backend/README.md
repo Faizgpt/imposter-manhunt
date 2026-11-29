@@ -175,6 +175,45 @@ and does not resume active games or broadcast recovered state. This recovery
 path is not connected to normal backend startup or live socket handlers; it
 does not change the in-memory behavior above.
 
+When a caller explicitly constructs the durable backend server, its PostgreSQL
+pool must receive a connection URI or explicit host, database, and user values.
+Conflicting URI and explicit connection fields are rejected. The durable factory
+does not use ambient PostgreSQL connection defaults; passwords must be supplied
+explicitly, and password-provider errors are redacted. Remote database hosts
+require TLS with certificate verification enabled, and certificate identity is
+checked against the configured database host. The durable TLS configuration
+allows only `ca`, `cert`, `crl`, `key`, `pfx`, `passphrase`, and
+`rejectUnauthorized: true`; custom CA and client certificate material remain
+supported. It rejects nested transport or identity overrides such as `socket`,
+`host`, `port`, `path`, `servername`, `lookup`, and custom identity-check
+callbacks, as well as options not on that allowlist. Plaintext is allowed only
+for loopback hosts or local Unix sockets. Private network addresses are treated
+as remote. Normal startup does not construct this durable runtime and remains
+in-memory. The durable factory rejects native PostgreSQL driver selection
+(including `NODE_PG_FORCE_NATIVE`) and uses only the audited JavaScript client;
+this restriction does not affect normal startup.
+Durable startup, listen, and shutdown failures are returned as generic errors
+with a safe failure phase and without the original error or cause. The durable
+factory also installs a pool error listener before runtime initialization.
+Any asynchronous idle-client error is logged only as a generic diagnostic and
+triggers a graceful durable-server shutdown, which stops admission and attempts
+to release the runtime lease and pool through the existing cleanup path; the
+runtime does not automatically restart. If cleanup continues after the shutdown
+deadline and later fails, it emits a static diagnostic; a failure in the logger
+itself is contained. A shutdown failure is also logged only as a generic
+diagnostic.
+`PoolConfig.log`, `onConnect`, and `verify` callbacks, as well as custom
+`Promise` constructors, are rejected because they can expose raw driver errors
+or credential-bearing client objects. Caller-provided `stream` and `connection`
+overrides, including URI-derived options, are rejected so they cannot bypass
+normalized connection and TLS settings. URI-provided callback parameters are
+rejected too. These restrictions apply only to explicit durable construction.
+The durable server's `runtimeDependencies.createPool` override is a trusted
+dependency-injection seam for controlled embedding and tests. It receives
+normalized configuration but can ignore it; the TLS guarantees above apply to
+the default factory or to an injected factory that honors the configuration.
+The production entry point does not inject a durable pool factory.
+
 If a durable disconnected-player removal commits but its gameplay or socket
 side effects fail, that room's gameplay is suspended for the remainder of the
 running process. Reconnect and read-only room state may remain available, but

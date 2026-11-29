@@ -12,6 +12,9 @@ import {
 import {
   DurableRoomExpirationWorker,
 } from "./durable-room-expiration-worker.js";
+import type {
+  DurableRoomExpirationFailure,
+} from "./durable-room-expiration-worker.js";
 import {
   RoomJoinError,
   RoomRuntimeFencingError,
@@ -166,20 +169,23 @@ function createWorker(
     epoch?: string;
     ready?: () => boolean;
     schedule?: (callback: () => void, delayMs: number) => () => void;
-    onReport?: (error: unknown, roomCode?: RoomCode) => void;
+    onReport?: (failure: DurableRoomExpirationFailure, roomCode?: RoomCode) => void;
     batchSize?: number;
   } = {},
 ): {
   worker: DurableRoomExpirationWorker;
   scheduled: Array<{ callback: () => void; delayMs: number; cancelled: boolean }>;
-  reports: Array<{ error: unknown; roomCode?: RoomCode }>;
+  reports: Array<{ failure: DurableRoomExpirationFailure; roomCode?: RoomCode }>;
 } {
   const scheduled: Array<{
     callback: () => void;
     delayMs: number;
     cancelled: boolean;
   }> = [];
-  const reports: Array<{ error: unknown; roomCode?: RoomCode }> = [];
+  const reports: Array<{
+    failure: DurableRoomExpirationFailure;
+    roomCode?: RoomCode;
+  }> = [];
   const worker = new DurableRoomExpirationWorker({
     isServingReady: options.ready ?? (() => true),
     intervalMs: 100,
@@ -194,9 +200,9 @@ function createWorker(
     listDue: (limit) => database.listDue(limit),
     expire: (candidate) => database.expire(candidate, options.epoch),
     completeCleanup: (expired) => database.completeCleanup(expired),
-    reportFailure: (error, roomCode) => {
-      reports.push({ error, ...(roomCode ? { roomCode } : {}) });
-      options.onReport?.(error, roomCode);
+    reportFailure: (failure, roomCode) => {
+      reports.push({ failure, ...(roomCode ? { roomCode } : {}) });
+      options.onReport?.(failure, roomCode);
     },
   });
   return { worker, scheduled, reports };
@@ -395,8 +401,57 @@ test("stale versions and fencing epochs cannot expire or remove a room", async (
   assert.equal(room.lifecycleStatus, "active");
   assert.equal(database.memoryRooms.has(room.roomId), true);
   assert.equal(reports.length, 1);
-  assert.ok(reports[0]?.error instanceof RoomRuntimeFencingError);
+  assert.equal(reports[0]?.failure, "expiration_failed");
   worker.stop();
+});
+
+test("throwing expiration reporters do not interrupt retries or leak rejections", async () => {
+  const database = new FakeExpirationDatabase();
+  const room = database.addRoom({
+    roomCode: "RTRY",
+    expiresAtMs: database.nowMs - 1,
+  });
+  database.failBeforeCommit = true;
+  const { worker, scheduled, reports } = createWorker(database, {
+    onReport: () => {
+      throw new Error("reporter failure containing secret credentials");
+    },
+  });
+  const originalConsoleError = console.error;
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  console.error = () => {
+    throw new Error("logger failure containing secret credentials");
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
+
+  try {
+    worker.start();
+    scheduled[0]?.callback();
+    await worker.drain();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    assert.equal(room.lifecycleStatus, "active");
+    assert.equal(worker.pendingCount, 1);
+    assert.equal(reports[0]?.failure, "expiration_failed");
+    assert.equal(scheduled[1]?.delayMs, 100);
+
+    scheduled[1]?.callback();
+    await worker.drain();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    assert.equal(room.lifecycleStatus, "expired");
+    assert.equal(worker.pendingCount, 0);
+    assert.deepEqual(unhandledRejections, []);
+    worker.stop();
+    assert.equal(scheduled[2]?.cancelled, true);
+  } finally {
+    worker.stop();
+    process.off("unhandledRejection", onUnhandledRejection);
+    console.error = originalConsoleError;
+  }
 });
 
 test("a stopped worker settles in-flight discovery without starting another cleanup", async () => {
