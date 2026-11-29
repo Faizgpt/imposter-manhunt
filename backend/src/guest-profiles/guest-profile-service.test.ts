@@ -9,6 +9,8 @@ import { GuestProfileService } from "./guest-profile-service.js";
 const TEST_SERVICE_ROLE_KEY = "test-service-role-key";
 const TEST_CONFIG: BackendConfig = {
   port: 0,
+  roomRuntimeMode: "memory",
+  databaseUrl: null,
   allowedOrigins: ["*"],
   reconnectGracePeriodMs: 5_000,
   nodeEnv: "test",

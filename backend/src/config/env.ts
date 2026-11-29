@@ -1,5 +1,7 @@
 export interface BackendConfig {
   port: number;
+  roomRuntimeMode: "memory" | "durable";
+  databaseUrl: string | null;
   allowedOrigins: string[];
   reconnectGracePeriodMs: number;
   nodeEnv: "development" | "test" | "production";
@@ -30,6 +32,48 @@ const DEFAULT_LATE_GAME_EXPOSURE_DURATIONS: LateGameExposureDurations = {
 };
 const MAX_RECONNECT_GRACE_PERIOD_MS = 86_400_000;
 const MAX_TRUST_PROXY_HOPS = 5;
+
+function parseRoomRuntimeMode(
+  value: string | undefined,
+): BackendConfig["roomRuntimeMode"] {
+  const mode = value ?? "memory";
+  if (mode !== "memory" && mode !== "durable") {
+    throw new Error("ROOM_RUNTIME_MODE must be memory or durable.");
+  }
+  return mode;
+}
+
+function parseDatabaseUrl(
+  value: string | undefined,
+  roomRuntimeMode: BackendConfig["roomRuntimeMode"],
+): string | null {
+  if (roomRuntimeMode === "memory") {
+    return null;
+  }
+  const databaseUrl = value?.trim();
+  if (!databaseUrl) {
+    throw new Error(
+      "DATABASE_URL must be configured when ROOM_RUNTIME_MODE=durable.",
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(databaseUrl);
+  } catch {
+    throw new Error("DATABASE_URL must be a valid PostgreSQL connection URL.");
+  }
+  if (
+    (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:")
+    || !parsed.hostname
+    || !parsed.username
+    || !parsed.password
+    || parsed.pathname.length < 2
+  ) {
+    throw new Error("DATABASE_URL must be a valid PostgreSQL connection URL.");
+  }
+  return databaseUrl;
+}
 
 function parseNodeEnvironment(
   value: string | undefined,
@@ -268,6 +312,11 @@ function parseGuestProfilesConfig(
 export function loadConfig(
   environment: NodeJS.ProcessEnv = process.env,
 ): BackendConfig {
+  const roomRuntimeMode = parseRoomRuntimeMode(environment.ROOM_RUNTIME_MODE);
+  const databaseUrl = parseDatabaseUrl(
+    environment.DATABASE_URL,
+    roomRuntimeMode,
+  );
   const nodeEnv = parseNodeEnvironment(environment.NODE_ENV);
   const clientIpMode = parseClientIpMode(environment.CLIENT_IP_MODE);
   const allowedOrigins = parseAllowedOrigins(
@@ -321,6 +370,8 @@ export function loadConfig(
 
   return {
     port: parseIntegerSetting("PORT", environment.PORT, DEFAULT_PORT, 1, 65_535),
+    roomRuntimeMode,
+    databaseUrl,
     allowedOrigins,
     reconnectGracePeriodMs: parseIntegerSetting(
       "RECONNECT_GRACE_PERIOD_MS",

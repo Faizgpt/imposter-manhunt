@@ -150,9 +150,9 @@ Keep the warning visible and revisit it when Expo ships an SDK 58-compatible
 
 ## Persistence and restart behavior
 
-The normal backend entry point keeps the room service and all game services in
-memory. It is not wired to the durable-room runtime, so a normal process
-restart loses:
+The backend defaults to `ROOM_RUNTIME_MODE=memory`; omitting the variable has
+the same effect. Memory mode does not initialize PostgreSQL, and a normal
+process restart loses:
 
 - Rooms, room membership, player connection state, and host assignments.
 - Hashed reconnect tokens and the active reconnect window.
@@ -168,15 +168,33 @@ locations. A first release should either clearly treat restarts as ending all
 active games or defer public launch until the product's restart expectations
 are settled.
 
-The separately constructed `DurableRoomRuntime` has an explicit, isolated
-recovery path for waiting-room metadata and reconnect credentials. It runs only
-after acquiring the fenced runtime lease, restores members as disconnected,
-and does not resume active games or broadcast recovered state. This recovery
-path is not connected to normal backend startup or live socket handlers; it
-does not change the in-memory behavior above.
+An opt-in experimental mode is available by setting
+`ROOM_RUNTIME_MODE=durable` and configuring `DATABASE_URL` with a valid
+PostgreSQL connection URL. The mode remains disabled by default and is not
+enabled by the Railway deployment guide. Durable startup uses a finite
+10-second connection timeout, acquires the fenced runtime lease, completes
+waiting-room recovery, and only then begins listening. Graceful shutdown closes
+the server and durable runtime, releasing the session-level advisory lock.
 
-When a caller explicitly constructs the durable backend server, its PostgreSQL
-pool must receive a connection URI or explicit host, database, and user values.
+| Variable | Guidance |
+| --- | --- |
+| `ROOM_RUNTIME_MODE` | Optional. Defaults to `memory`; set to `durable` only for an explicitly reviewed experimental deployment. Other values are rejected. |
+| `DATABASE_URL` | Required only when `ROOM_RUNTIME_MODE=durable`. Use a valid provider-issued PostgreSQL URL with explicit host, database, user, and password. Store it as a secret and never commit or log it. It is ignored in memory mode. |
+
+Because that lock is session-level and must remain held for the runtime's
+lifetime, Supabase deployments must use either a direct PostgreSQL connection
+when the deployment network supports it, or the Supabase shared pooler in
+**session mode**. Do not use transaction-mode pooling for this runtime.
+
+Durable recovery restores waiting-room metadata and reconnect credentials,
+marks recovered members disconnected, and does not resume active games or
+broadcast recovered state. Active games remain ephemeral and must not be
+treated as resumed after restart. Never put a real database password or
+connection URL in source control or logs; configure the URL through a secret
+environment variable.
+
+In durable mode, the backend's PostgreSQL pool receives a connection URI or
+explicit host, database, and user values.
 Conflicting URI and explicit connection fields are rejected. The durable factory
 does not use ambient PostgreSQL connection defaults; passwords must be supplied
 explicitly, and password-provider errors are redacted. Remote database hosts
@@ -188,8 +206,8 @@ supported. It rejects nested transport or identity overrides such as `socket`,
 `host`, `port`, `path`, `servername`, `lookup`, and custom identity-check
 callbacks, as well as options not on that allowlist. Plaintext is allowed only
 for loopback hosts or local Unix sockets. Private network addresses are treated
-as remote. Normal startup does not construct this durable runtime and remains
-in-memory. The durable factory rejects native PostgreSQL driver selection
+as remote. Memory mode does not construct the durable runtime. The durable
+factory rejects native PostgreSQL driver selection
 (including `NODE_PG_FORCE_NATIVE`) and uses only the audited JavaScript client;
 this restriction does not affect normal startup.
 Durable startup, listen, and shutdown failures are returned as generic errors
@@ -225,12 +243,12 @@ automatic replay of the committed removal or its public events.
 
 ## Durable-runtime reconciliation exhaustion recovery
 
-This procedure applies only to a deployment that explicitly constructs and
-injects `DurableRoomRuntime`. The normal backend entry point and the documented
-Railway start command do not enable that runtime. Confirm that the actual
-deployment is intentionally running the durable runtime before using these
-steps; the repository does not define a durable-runtime-specific deployment
-command or process configuration.
+This procedure applies only to a deployment that explicitly enables
+`ROOM_RUNTIME_MODE=durable`. The normal backend entry point defaults to memory,
+and the documented Railway start command does not enable durable mode. Confirm
+that the actual deployment is intentionally running the durable runtime before
+using these steps; the repository does not define a durable-runtime-specific
+Railway configuration.
 
 ### Identify an exhausted room
 

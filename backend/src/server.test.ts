@@ -57,6 +57,8 @@ import type { Pool, PoolConfig } from "pg";
 import { createBackendServer } from "./server.js";
 import { createDurableBackendServer } from "./server.js";
 import type { BackendServer } from "./server.js";
+import { startBackendEntrypoint } from "./backend-entrypoint.js";
+import type { BackendEntrypointDependencies } from "./backend-entrypoint.js";
 import type { GameRuntime, GameTimer } from "./games/imposter/classic-game-service.js";
 import { loadConfig } from "./config/env.js";
 import type { BackendConfig } from "./config/env.js";
@@ -90,6 +92,8 @@ type TestPool = Pool & EventEmitter;
 
 const TEST_CONFIG: BackendConfig = {
   port: 0,
+  roomRuntimeMode: "memory",
+  databaseUrl: null,
   allowedOrigins: ["*"],
   reconnectGracePeriodMs: 5_000,
   nodeEnv: "test",
@@ -398,6 +402,28 @@ function deferred<T>(): {
   return { promise, resolve };
 }
 
+function createEntrypointTestServer(
+  events: string[],
+  closeFailure?: Error,
+): ReturnType<BackendEntrypointDependencies["createMemoryServer"]> {
+  return {
+    async listen() {
+      events.push("listen");
+      return {
+        address: "127.0.0.1",
+        family: "IPv4",
+        port: 4321,
+      };
+    },
+    async close() {
+      events.push("close");
+      if (closeFailure) {
+        throw closeFailure;
+      }
+    },
+  };
+}
+
 async function assertNoEventDuring<T>(
   client: TestClient,
   eventName: string,
@@ -417,6 +443,239 @@ async function assertNoEventDuring<T>(
     client.off(eventName, handler);
   }
 }
+
+test("entrypoint defaults to memory and never initializes durable PostgreSQL", async () => {
+  const events: string[] = [];
+  const logs: Parameters<BackendEntrypointDependencies["log"]>[0][] = [];
+  const exitCodes: number[] = [];
+  const server = createEntrypointTestServer(events);
+  const lifecycle = startBackendEntrypoint(loadConfig({}), {
+    createMemoryServer(config) {
+      assert.equal(config.roomRuntimeMode, "memory");
+      events.push("memory-server");
+      return server;
+    },
+    async createDurableServer() {
+      events.push("durable-server");
+      throw new Error("Durable factory must not run in memory mode.");
+    },
+    registerSignalHandler() {},
+    log: (entry) => logs.push(entry),
+    setExitCode: (code) => exitCodes.push(code),
+  });
+
+  await lifecycle.startup;
+  assert.deepEqual(events, ["memory-server", "listen"]);
+  assert.equal(
+    logs.some((entry) => entry.message === "Backend server listening."),
+    true,
+  );
+  await lifecycle.shutdown("SIGTERM");
+  assert.deepEqual(events, ["memory-server", "listen", "close"]);
+  assert.deepEqual(exitCodes, [0]);
+});
+
+test("entrypoint durable mode waits for initialization and uses a finite connection timeout", async () => {
+  const events: string[] = [];
+  const logs: Parameters<BackendEntrypointDependencies["log"]>[0][] = [];
+  const startupServer = deferred<
+    ReturnType<BackendEntrypointDependencies["createMemoryServer"]>
+  >();
+  const config = loadConfig({
+    ROOM_RUNTIME_MODE: "durable",
+    DATABASE_URL:
+      "postgresql://test-user:test-password@db.example.invalid/testdb",
+  });
+  const lifecycle = startBackendEntrypoint(config, {
+    createMemoryServer() {
+      throw new Error("Memory factory must not run in durable mode.");
+    },
+    async createDurableServer(_config, options) {
+      events.push("durable-initialization");
+      assert.equal(options.poolConfig.connectionString, config.databaseUrl);
+      assert.equal(options.poolConfig.connectionTimeoutMillis, 10_000);
+      return startupServer.promise;
+    },
+    registerSignalHandler() {},
+    log: (entry) => logs.push(entry),
+    setExitCode() {},
+  });
+
+  await Promise.resolve();
+  assert.deepEqual(events, ["durable-initialization"]);
+  assert.equal(
+    logs.some((entry) => entry.message === "Backend server listening."),
+    false,
+  );
+  startupServer.resolve(createEntrypointTestServer(events));
+  await lifecycle.startup;
+  assert.deepEqual(events, ["durable-initialization", "listen"]);
+  await lifecycle.shutdown("SIGTERM");
+  assert.deepEqual(events, ["durable-initialization", "listen", "close"]);
+});
+
+test("entrypoint shutdown during durable startup waits then closes without listening", async () => {
+  const events: string[] = [];
+  const exitCodes: number[] = [];
+  const startupServer = deferred<
+    ReturnType<BackendEntrypointDependencies["createMemoryServer"]>
+  >();
+  const config = loadConfig({
+    ROOM_RUNTIME_MODE: "durable",
+    DATABASE_URL:
+      "postgresql://test-user:test-password@test-db.example.invalid/testdb",
+  });
+  let sigtermHandler: (() => void) | undefined;
+  const lifecycle = startBackendEntrypoint(config, {
+    createMemoryServer() {
+      throw new Error("Memory factory must not run in durable mode.");
+    },
+    async createDurableServer() {
+      events.push("durable-initialization");
+      return startupServer.promise;
+    },
+    registerSignalHandler(signal, handler) {
+      if (signal === "SIGTERM") {
+        sigtermHandler = handler;
+      }
+    },
+    log() {},
+    setExitCode: (code) => exitCodes.push(code),
+  });
+
+  await Promise.resolve();
+  assert.ok(sigtermHandler);
+  sigtermHandler();
+  const shutdown = lifecycle.shutdown("SIGTERM");
+  startupServer.resolve(createEntrypointTestServer(events));
+  await lifecycle.startup;
+  await shutdown;
+  assert.deepEqual(events, ["durable-initialization", "close"]);
+  assert.deepEqual(exitCodes, [0]);
+});
+
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  test(`entrypoint closes a pending listen on ${signal} and repeated signals`, async () => {
+    const events: string[] = [];
+    const logs: Parameters<BackendEntrypointDependencies["log"]>[0][] = [];
+    const exitCodes: number[] = [];
+    const pendingListen = deferred<
+      Awaited<ReturnType<BackendServer["listen"]>>
+    >();
+    const signalHandlers = new Map<NodeJS.Signals, () => void>();
+    const server: ReturnType<
+      BackendEntrypointDependencies["createMemoryServer"]
+    > = {
+      listen() {
+        events.push("listen-started");
+        return pendingListen.promise;
+      },
+      async close() {
+        events.push("close");
+      },
+    };
+    const lifecycle = startBackendEntrypoint(loadConfig({}), {
+      createMemoryServer: () => server,
+      async createDurableServer() {
+        throw new Error("Durable factory must not run in memory mode.");
+      },
+      registerSignalHandler(registeredSignal, handler) {
+        signalHandlers.set(registeredSignal, handler);
+      },
+      log: (entry) => logs.push(entry),
+      setExitCode: (code) => exitCodes.push(code),
+    });
+
+    await Promise.resolve();
+    assert.deepEqual(events, ["listen-started"]);
+    const repeatedSignal = signal === "SIGINT" ? "SIGTERM" : "SIGINT";
+    signalHandlers.get(signal)?.();
+    signalHandlers.get(repeatedSignal)?.();
+    const shutdown = lifecycle.shutdown(signal);
+    assert.strictEqual(lifecycle.shutdown(repeatedSignal), shutdown);
+    assert.deepEqual(events, ["listen-started"]);
+
+    let shutdownCompleted = false;
+    void shutdown.then(() => {
+      shutdownCompleted = true;
+    });
+    await Promise.resolve();
+    assert.equal(shutdownCompleted, false);
+
+    pendingListen.resolve({
+      address: "127.0.0.1",
+      family: "IPv4",
+      port: 4321,
+    });
+    await Promise.all([lifecycle.startup, shutdown]);
+
+    assert.deepEqual(events, ["listen-started", "close"]);
+    assert.equal(events.filter((event) => event === "close").length, 1);
+    assert.equal(
+      logs.some((entry) => entry.message === "Backend server listening."),
+      false,
+    );
+    assert.deepEqual(exitCodes, [0]);
+  });
+}
+
+test("entrypoint contains durable startup and shutdown failures without logging credentials", async () => {
+  const databaseUrl =
+    "postgresql://test-user:do-not-log-this@db.example.invalid/testdb";
+  const config = loadConfig({
+    ROOM_RUNTIME_MODE: "durable",
+    DATABASE_URL: databaseUrl,
+  });
+  const startupLogs: Parameters<BackendEntrypointDependencies["log"]>[0][] = [];
+  const startupExitCodes: number[] = [];
+  const startupFailure = startBackendEntrypoint(config, {
+    createMemoryServer() {
+      throw new Error("Memory factory must not run in durable mode.");
+    },
+    async createDurableServer() {
+      throw new Error(databaseUrl);
+    },
+    registerSignalHandler() {},
+    log: (entry) => startupLogs.push(entry),
+    setExitCode: (code) => startupExitCodes.push(code),
+  });
+  await startupFailure.startup;
+  await startupFailure.shutdown("SIGTERM");
+  assert.deepEqual(startupExitCodes, [1]);
+  assert.equal(JSON.stringify(startupLogs).includes(databaseUrl), false);
+  assert.equal(JSON.stringify(startupLogs).includes("do-not-log-this"), false);
+  assert.equal(
+    startupLogs.some(
+      (entry) => entry.message === "Backend server failed to start.",
+    ),
+    true,
+  );
+
+  const shutdownLogs: Parameters<BackendEntrypointDependencies["log"]>[0][] = [];
+  const shutdownExitCodes: number[] = [];
+  const server = createEntrypointTestServer(
+    [],
+    new Error("memory shutdown failed"),
+  );
+  const shutdownFailure = startBackendEntrypoint(loadConfig({}), {
+    createMemoryServer: () => server,
+    async createDurableServer() {
+      throw new Error("Durable factory must not run in memory mode.");
+    },
+    registerSignalHandler() {},
+    log: (entry) => shutdownLogs.push(entry),
+    setExitCode: (code) => shutdownExitCodes.push(code),
+  });
+  await shutdownFailure.startup;
+  await shutdownFailure.shutdown("SIGINT");
+  assert.deepEqual(shutdownExitCodes, [1]);
+  assert.equal(
+    shutdownLogs.some(
+      (entry) => entry.message === "Backend server shutdown failed.",
+    ),
+    true,
+  );
+});
 
 test("normal server keeps room creation in memory without durable commands", async (t) => {
   const { server, url } = await createTestServer(t);

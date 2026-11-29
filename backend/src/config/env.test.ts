@@ -6,6 +6,8 @@ test("development config defaults to permissive origins and approved exposure du
   const config = loadConfig({});
 
   assert.equal(config.nodeEnv, "development");
+  assert.equal(config.roomRuntimeMode, "memory");
+  assert.equal(config.databaseUrl, null);
   assert.equal(config.clientIpMode, "socket");
   assert.deepEqual(config.allowedOrigins, ["*"]);
   assert.equal(config.trustProxyHops, 0);
@@ -17,6 +19,61 @@ test("development config defaults to permissive origins and approved exposure du
     clueDurationSeconds: 15,
     warningDurationSeconds: 5,
   });
+});
+
+test("room runtime mode is opt-in and validates its PostgreSQL URL", () => {
+  const memoryConfig = loadConfig({
+    ROOM_RUNTIME_MODE: "memory",
+    DATABASE_URL: "not-a-database-url",
+  });
+  assert.equal(memoryConfig.roomRuntimeMode, "memory");
+  assert.equal(memoryConfig.databaseUrl, null);
+
+  const durableConfig = loadConfig({
+    ROOM_RUNTIME_MODE: "durable",
+    DATABASE_URL:
+      "postgresql://test-user:test-password@db.example.invalid/testdb",
+  });
+  assert.equal(durableConfig.roomRuntimeMode, "durable");
+  assert.equal(
+    durableConfig.databaseUrl,
+    "postgresql://test-user:test-password@db.example.invalid/testdb",
+  );
+
+  assert.throws(
+    () => loadConfig({ ROOM_RUNTIME_MODE: "durable" }),
+    /DATABASE_URL must be configured/,
+  );
+  assert.throws(
+    () => loadConfig({
+      ROOM_RUNTIME_MODE: "durable",
+      DATABASE_URL: " ",
+    }),
+    /DATABASE_URL must be configured/,
+  );
+  for (const value of [
+    "invalid",
+    "https://db.example.invalid/testdb",
+    "postgresql://db.example.invalid/testdb",
+    "postgresql://test-user@db.example.invalid",
+    "postgresql://test-user@db.example.invalid/testdb",
+  ]) {
+    assert.throws(
+      () => loadConfig({
+        ROOM_RUNTIME_MODE: "durable",
+        DATABASE_URL: value,
+      }),
+      /DATABASE_URL must be a valid PostgreSQL connection URL/,
+      `expected ${JSON.stringify(value)} to be rejected`,
+    );
+  }
+  for (const value of ["", "postgres", "Durable"]) {
+    assert.throws(
+      () => loadConfig({ ROOM_RUNTIME_MODE: value }),
+      /ROOM_RUNTIME_MODE must be memory or durable/,
+      `expected ${JSON.stringify(value)} to be rejected`,
+    );
+  }
 });
 
 test("Manhunt Freeze range is optional and requires a positive finite number", () => {

@@ -88,6 +88,7 @@ Other `RAILWAY_*` variables are not required by this backend.
 | --- | --- |
 | `NODE_ENV` | `production`. This automatically enables HTTPS enforcement; there is no separate `REQUIRE_HTTPS` variable. |
 | `ALLOWED_ORIGINS` | Required by production startup. Set to a comma-separated list of exact HTTPS origins. The value cannot be finalized until the Railway domain is generated. If only native mobile clients are used initially, use the actual HTTPS API origin to satisfy startup validation; add any browser frontend's exact HTTPS origin if one is deployed later. |
+| `ROOM_RUNTIME_MODE` | Omit it or set it to `memory`. Durable PostgreSQL startup is opt-in and is not enabled by this Railway guide. |
 | `CLIENT_IP_MODE` | Set explicitly to `railway`. The backend also checks Railway's `RAILWAY_SERVICE_ID` marker and refuses startup if Railway is detected but this mode is not selected. |
 | `TRUST_PROXY_HOPS` | Do not set this in Railway mode; the backend rejects it if present. It is only for the existing numeric-hop behavior on other reverse-proxy providers. |
 | `SUPABASE_URL` | Optional. Set to the Supabase project URL to enable persistent guest profiles. |
@@ -95,6 +96,11 @@ Other `RAILWAY_*` variables are not required by this backend.
 
 `RECONNECT_GRACE_PERIOD_MS` is optional and defaults to `120000`. Do not set it
 unless the reconnect window is intentionally being changed.
+
+Do not configure `DATABASE_URL` or set `ROOM_RUNTIME_MODE=durable` for this
+deployment. Durable mode is an experimental opt-in that requires a separately
+reviewed PostgreSQL deployment and session-level advisory-lock support; it is
+not part of the Railway setup described here.
 
 Configure `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` together only if
 persistent guest-profile creation and restoration are being enabled. Both the
@@ -182,7 +188,10 @@ After configuration and deployment:
 Rooms, reconnect credentials (stored as hashes), game sessions, timers, and
 Manhunt's private location state are in memory. Restarting or redeploying loses
 active rooms and games. Active games cannot safely resume after a restart;
-players must create or join a new room. No database or Redis has been added.
+players must create or join a new room. No database is configured or required
+for this deployment; Redis is not used.
+The backend's default `ROOM_RUNTIME_MODE=memory` preserves this behavior.
+Durable mode is not enabled by the deployment instructions above.
 
 Use exactly one backend instance for the initial deployment. Do not enable
 multiple replicas until shared state, distributed rate limiting, and Socket.IO
