@@ -109,6 +109,8 @@ function createTestPool(max = 2): Pool {
   });
 }
 
+const FENCING_TEST_CONNECTION_TIMEOUT_MS = 10_000;
+
 function createFencingTestPool(max = 3): Pool {
   const database = process.env.ROOM_RUNTIME_FENCING_TEST_DATABASE;
   const user = process.env.ROOM_RUNTIME_FENCING_TEST_USER;
@@ -128,7 +130,72 @@ function createFencingTestPool(max = 3): Pool {
     user,
     password: "local-trust-auth-only",
     max,
+    connectionTimeoutMillis: FENCING_TEST_CONNECTION_TIMEOUT_MS,
   });
+}
+
+const FENCING_TEST_OPERATION_TIMEOUT_MS = 5_000;
+
+type FencingTestLease = Awaited<ReturnType<typeof acquireRoomRuntimeLease>>;
+
+type BoundedResult<T> =
+  | { status: "fulfilled"; value: T }
+  | { status: "rejected"; error: unknown }
+  | { status: "timed_out" };
+
+interface TrackedFencingPool {
+  label: string;
+  pool: Pool;
+  activeClients: Set<PoolClient>;
+}
+
+function createTrackedFencingPool(
+  label: string,
+  max: number,
+): TrackedFencingPool {
+  const pool = createFencingTestPool(max);
+  const activeClients = new Set<PoolClient>();
+  pool.on("acquire", (client) => activeClients.add(client));
+  pool.on("release", (_error, client) => activeClients.delete(client));
+  return { label, pool, activeClients };
+}
+
+async function settleWithin<T>(
+  promise: Promise<T>,
+  timeoutMs = FENCING_TEST_OPERATION_TIMEOUT_MS,
+): Promise<BoundedResult<T>> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const settled = promise.then(
+    (value): BoundedResult<T> => ({ status: "fulfilled", value }),
+    (error): BoundedResult<T> => ({ status: "rejected", error }),
+  );
+  const timedOut = new Promise<BoundedResult<T>>((resolve) => {
+    timeout = setTimeout(() => resolve({ status: "timed_out" }), timeoutMs);
+  });
+  const result = await Promise.race([settled, timedOut]);
+  if (timeout !== undefined) {
+    clearTimeout(timeout);
+  }
+  return result;
+}
+
+function discardTrackedClients(
+  tracked: TrackedFencingPool | undefined,
+  reason: string,
+): unknown[] {
+  if (!tracked) {
+    return [];
+  }
+  const errors: unknown[] = [];
+  for (const client of tracked.activeClients) {
+    try {
+      client.release(new Error(reason));
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  tracked.activeClients.clear();
+  return errors;
 }
 
 let repositoryFencingEpoch = "0";
@@ -140,6 +207,19 @@ function createTestRepository(
   const repository = new PostgresRoomRepository(pool);
   repository.setRuntimeFencingEpoch(epoch);
   return repository;
+}
+
+async function restoreDisconnectedDeadlineConstraint(pool: Pool): Promise<void> {
+  await pool.query(
+    `ALTER TABLE public.room_players
+     DROP CONSTRAINT IF EXISTS room_players_disconnected_deadline_required,
+     ADD CONSTRAINT room_players_disconnected_deadline_required
+     CHECK (
+       membership_status <> 'active'
+       OR connection_status <> 'disconnected'
+       OR reconnect_deadline_at IS NOT NULL
+     ) NOT VALID`,
+  );
 }
 
 function createInput(
@@ -1351,220 +1431,6 @@ test("PostgresRoomRepository creates a room and host atomically", async (t) => {
         });
       });
 
-      await t.test(
-        "database fencing serializes an in-flight old owner before rejecting stale writes",
-        {
-          skip:
-            !process.env.ROOM_RUNTIME_FENCING_TEST_DATABASE
-            || !process.env.ROOM_RUNTIME_FENCING_TEST_USER,
-        },
-        async () => {
-          const poolA = createFencingTestPool(4);
-          const poolB = createFencingTestPool(3);
-          let leaseA: Awaited<ReturnType<typeof acquireRoomRuntimeLease>> | undefined;
-          let leaseB: Awaited<ReturnType<typeof acquireRoomRuntimeLease>> | undefined;
-          let leaseBPromise:
-            | Promise<Awaited<ReturnType<typeof acquireRoomRuntimeLease>>>
-            | undefined;
-          let mutationPromise:
-            | ReturnType<PostgresRoomRepository["updateWaitingRoomSettings"]>
-            | undefined;
-          let cleanupBlocker: (() => Promise<void>) | undefined;
-          let roomId: string | undefined;
-
-          const waitForLockWait = async (needle: string): Promise<void> => {
-            for (let attempt = 0; attempt < 300; attempt += 1) {
-              const waiting = await poolA.query<{ pid: number }>(
-                `SELECT pid
-                 FROM pg_stat_activity
-                 WHERE datname = current_database()
-                   AND wait_event_type = 'Lock'
-                   AND query LIKE $1`,
-                [`%${needle}%`],
-              );
-              if (waiting.rowCount && waiting.rowCount > 0) {
-                return;
-              }
-              await new Promise((resolve) => setTimeout(resolve, 10));
-            }
-            assert.fail(`No PostgreSQL lock wait observed for ${needle}.`);
-          };
-
-          try {
-            leaseA = await acquireRoomRuntimeLease(poolA);
-            const epochA = leaseA.fencingEpoch;
-            const oldRepository = createTestRepository(poolA, leaseA.fencingEpoch);
-            const roomCode = randomUUID()
-              .replace(/-/g, "")
-              .split("")
-              .map((character) =>
-                String.fromCharCode(65 + (Number.parseInt(character, 16) % 26)),
-              )
-              .join("")
-              .slice(0, 4);
-            const input = createInput(
-              randomUUID(),
-              randomUUID(),
-              roomCode,
-              {
-                gameMode: "impostor-classic",
-                maxPlayers: 4,
-                isPrivate: false,
-                classicImpostor: {
-                  impostorCount: DEFAULT_IMPOSTOR_COUNT,
-                  discussionDurationSeconds: DEFAULT_DISCUSSION_DURATION_SECONDS,
-                  votingDurationSeconds: DEFAULT_VOTING_DURATION_SECONDS,
-                },
-              },
-            );
-            roomId = input.roomId;
-            await oldRepository.createRoomWithHost(input);
-
-            const lockBlocker = await poolA.connect();
-            let blockerTransactionOpen = false;
-            cleanupBlocker = async () => {
-              if (blockerTransactionOpen) {
-                await lockBlocker.query("ROLLBACK");
-                blockerTransactionOpen = false;
-              }
-              lockBlocker.release();
-            };
-            await lockBlocker.query("BEGIN");
-            blockerTransactionOpen = true;
-            await lockBlocker.query(
-              "SELECT id FROM public.rooms WHERE id = $1 FOR UPDATE",
-              [input.roomId],
-            );
-            mutationPromise = oldRepository.updateWaitingRoomSettings({
-              roomCode: input.roomCode,
-              requestingPlayerId: input.hostPlayerId,
-              settings: {
-                ...input.settings,
-                maxPlayers: 5,
-              },
-            });
-            await waitForLockWait("FROM public.rooms");
-
-            await leaseA.release();
-            leaseA = undefined;
-            let leaseBResolved = false;
-            leaseBPromise = acquireRoomRuntimeLease(poolB).then((lease) => {
-              leaseBResolved = true;
-              return lease;
-            });
-            await waitForLockWait("UPDATE public.room_runtime_fencing");
-            assert.equal(leaseBResolved, false);
-
-            await lockBlocker.query("COMMIT");
-            blockerTransactionOpen = false;
-            lockBlocker.release();
-            cleanupBlocker = undefined;
-            const oldMutationResult = await mutationPromise;
-            assert.equal(oldMutationResult.version, "2");
-            leaseB = await leaseBPromise;
-            assert.ok(BigInt(leaseB.fencingEpoch) > BigInt(epochA));
-
-            const newRepository = createTestRepository(poolB, leaseB.fencingEpoch);
-            await assert.rejects(
-              oldRepository.updateWaitingRoomSettings({
-                roomCode: input.roomCode,
-                requestingPlayerId: input.hostPlayerId,
-                settings: {
-                  ...input.settings,
-                  maxPlayers: 6,
-                },
-              }),
-              RoomRuntimeFencingError,
-            );
-            const afterStaleAttempt = await poolA.query<{
-              max_players: number;
-              version: string;
-            }>(
-              "SELECT max_players, version::text FROM public.rooms WHERE id = $1",
-              [input.roomId],
-            );
-            assert.deepEqual(afterStaleAttempt.rows[0], {
-              max_players: 5,
-              version: "2",
-            });
-
-            const newMutation = await newRepository.updateWaitingRoomSettings({
-              roomCode: input.roomCode,
-              requestingPlayerId: input.hostPlayerId,
-              settings: {
-                ...input.settings,
-                maxPlayers: 6,
-              },
-            });
-            assert.equal(newMutation.version, "3");
-
-            assert.throws(
-              () => oldRepository.setRuntimeFencingEpoch(leaseB!.fencingEpoch),
-              /already been assigned/,
-            );
-            await assert.rejects(
-              oldRepository.updateWaitingRoomSettings({
-                roomCode: input.roomCode,
-                requestingPlayerId: input.hostPlayerId,
-                settings: {
-                  ...input.settings,
-                  maxPlayers: 7,
-                },
-              }),
-              RoomRuntimeFencingError,
-            );
-
-            await newRepository.prepareForRuntimeRecovery({
-              now: new Date(),
-              reconnectGracePeriodMs: 60_000,
-            });
-            const postRecoveryMutation =
-              await newRepository.updateWaitingRoomSettings({
-                roomCode: input.roomCode,
-                requestingPlayerId: input.hostPlayerId,
-                settings: {
-                  ...input.settings,
-                  maxPlayers: 7,
-                },
-              });
-            assert.ok(BigInt(postRecoveryMutation.version) > BigInt(newMutation.version));
-            await assert.rejects(
-              oldRepository.updateWaitingRoomSettings({
-                roomCode: input.roomCode,
-                requestingPlayerId: input.hostPlayerId,
-                settings: {
-                  ...input.settings,
-                  maxPlayers: 8,
-                },
-              }),
-              RoomRuntimeFencingError,
-            );
-          } finally {
-            if (cleanupBlocker) {
-              await cleanupBlocker();
-            }
-            if (mutationPromise) {
-              await mutationPromise.catch(() => undefined);
-            }
-            if (leaseBPromise) {
-              const pendingLease = await leaseBPromise.catch(() => undefined);
-              if (pendingLease && pendingLease !== leaseB) {
-                await pendingLease.release();
-              }
-            }
-            if (leaseB) {
-              await leaseB.release();
-            }
-            if (leaseA) {
-              await leaseA.release();
-            }
-            if (roomId) {
-              await poolA.query("DELETE FROM public.rooms WHERE id = $1", [roomId]);
-            }
-            await Promise.all([poolA.end(), poolB.end()]);
-          }
-        },
-      );
     }
 
     await t.test("Manhunt supports finish-to-lobby before rematch and countdown cancellation", async () => {
@@ -4285,6 +4151,624 @@ test("PostgresRoomRepository creates a room and host atomically", async (t) => {
   });
 });
 
+test(
+  "database fencing serializes an in-flight old owner before rejecting stale writes",
+  {
+    skip:
+      !process.env.ROOM_RUNTIME_FENCING_TEST_DATABASE
+      || !process.env.ROOM_RUNTIME_FENCING_TEST_USER,
+  },
+  async () => {
+    const cleanupErrors: unknown[] = [];
+    const trackedPools: TrackedFencingPool[] = [];
+    let leasePoolA: TrackedFencingPool | undefined;
+    let leasePoolB: TrackedFencingPool | undefined;
+    let setupPool: TrackedFencingPool | undefined;
+    let mutationPool: TrackedFencingPool | undefined;
+    let leaseA: FencingTestLease | undefined;
+    let leaseB: FencingTestLease | undefined;
+    let leaseAReleasePromise: Promise<void> | undefined;
+    let leaseBReleasePromise: Promise<void> | undefined;
+    let leaseBPromise: Promise<FencingTestLease> | undefined;
+    let mutationPromise:
+      | ReturnType<PostgresRoomRepository["updateWaitingRoomSettings"]>
+      | undefined;
+    let lockBlocker: PoolClient | undefined;
+    let blockerTransactionOpen = false;
+    let roomId: string | undefined;
+    let fixtureCleanupComplete = false;
+    let primaryFailure: unknown;
+    let hasPrimaryFailure = false;
+
+    const createPool = (label: string, max: number): TrackedFencingPool => {
+      const tracked = createTrackedFencingPool(label, max);
+      trackedPools.push(tracked);
+      return tracked;
+    };
+
+    const awaitOperation = async <T>(
+      promise: Promise<T>,
+      label: string,
+      timeoutMs = FENCING_TEST_OPERATION_TIMEOUT_MS,
+    ): Promise<T> => {
+      const outcome = await settleWithin(promise, timeoutMs);
+      if (outcome.status === "fulfilled") {
+        return outcome.value;
+      }
+      if (outcome.status === "rejected") {
+        throw outcome.error;
+      }
+      throw new Error(`${label} did not settle within ${timeoutMs}ms.`);
+    };
+
+    const discardPoolClients = (
+      tracked: TrackedFencingPool | undefined,
+      reason: string,
+    ): void => {
+      cleanupErrors.push(...discardTrackedClients(tracked, reason));
+    };
+
+    const cleanup = async (): Promise<void> => {
+      try {
+        if (leaseA) {
+          try {
+            leaseAReleasePromise ??= leaseA.release();
+            let releaseOutcome = await settleWithin(leaseAReleasePromise);
+            if (releaseOutcome.status === "timed_out") {
+              cleanupErrors.push(new Error("Lease A release timed out."));
+              discardPoolClients(
+                leasePoolA,
+                "Lease A release timed out; discarding its PostgreSQL client.",
+              );
+              releaseOutcome = await settleWithin(leaseAReleasePromise);
+            }
+            if (releaseOutcome.status === "rejected") {
+              cleanupErrors.push(
+                new Error("Lease A release failed.", { cause: releaseOutcome.error }),
+              );
+              leaseA = undefined;
+            } else if (releaseOutcome.status === "timed_out") {
+              cleanupErrors.push(
+                new Error("Lease A release remained unresolved after client disposal."),
+              );
+            } else {
+              leaseA = undefined;
+            }
+          } catch (error) {
+            cleanupErrors.push(new Error("Lease A release failed.", { cause: error }));
+            discardPoolClients(
+              leasePoolA,
+              "Lease A release threw; discarding its PostgreSQL client.",
+            );
+          }
+        }
+
+        if (lockBlocker) {
+          const blocker = lockBlocker;
+          lockBlocker = undefined;
+          if (blockerTransactionOpen) {
+            try {
+              const rollback = blocker.query("ROLLBACK");
+              let rollbackOutcome = await settleWithin(rollback);
+              if (rollbackOutcome.status === "fulfilled") {
+                blockerTransactionOpen = false;
+                blocker.release();
+              } else {
+                cleanupErrors.push(
+                  new Error("Blocker rollback failed or timed out.", {
+                    cause: rollbackOutcome.status === "rejected"
+                      ? rollbackOutcome.error
+                      : undefined,
+                  }),
+                );
+                blocker.release(new Error("Blocker rollback did not settle."));
+                rollbackOutcome = await settleWithin(rollback);
+                if (rollbackOutcome.status === "rejected") {
+                  cleanupErrors.push(
+                    new Error("Discarded blocker rollback failed.", {
+                      cause: rollbackOutcome.error,
+                    }),
+                  );
+                } else if (rollbackOutcome.status === "timed_out") {
+                  cleanupErrors.push(
+                    new Error("Discarded blocker rollback remained unresolved."),
+                  );
+                }
+              }
+            } catch (error) {
+              cleanupErrors.push(new Error("Blocker rollback failed.", { cause: error }));
+              try {
+                blocker.release(new Error("Blocker rollback threw."));
+              } catch (releaseError) {
+                cleanupErrors.push(
+                  new Error("Blocker client disposal failed.", { cause: releaseError }),
+                );
+              }
+            }
+          } else {
+            try {
+              blocker.release();
+            } catch (error) {
+              cleanupErrors.push(
+                new Error("Blocker client release failed.", { cause: error }),
+              );
+            }
+          }
+          lockBlocker = undefined;
+        }
+
+        if (mutationPromise) {
+          let mutationOutcome = await settleWithin(mutationPromise);
+          if (mutationOutcome.status === "timed_out") {
+            cleanupErrors.push(
+              new Error("Old-owner mutation remained blocked; discarding its client."),
+            );
+            discardPoolClients(
+              mutationPool,
+              "Old-owner mutation cleanup timed out; aborting its transaction.",
+            );
+            mutationOutcome = await settleWithin(mutationPromise);
+            if (mutationOutcome.status === "timed_out") {
+              cleanupErrors.push(
+                new Error("Old-owner mutation remained unresolved after client disposal."),
+              );
+            } else if (mutationOutcome.status === "rejected" && !hasPrimaryFailure) {
+              cleanupErrors.push(
+                new Error("Old-owner mutation failed during cleanup.", {
+                  cause: mutationOutcome.error,
+                }),
+              );
+            }
+          } else if (mutationOutcome.status === "rejected" && !hasPrimaryFailure) {
+            cleanupErrors.push(
+              new Error("Old-owner mutation failed during cleanup.", {
+                cause: mutationOutcome.error,
+              }),
+            );
+          }
+        }
+
+        if (leaseBPromise) {
+          let leaseBOutcome = await settleWithin(leaseBPromise);
+          if (leaseBOutcome.status === "timed_out") {
+            cleanupErrors.push(
+              new Error("Lease B acquisition remained blocked; discarding its client."),
+            );
+            discardPoolClients(
+              leasePoolB,
+              "Lease B acquisition cleanup timed out; aborting its connection.",
+            );
+            leaseBOutcome = await settleWithin(leaseBPromise);
+            if (leaseBOutcome.status === "timed_out") {
+              cleanupErrors.push(
+                new Error("Lease B acquisition remained unresolved after client disposal."),
+              );
+            }
+          }
+          if (leaseBOutcome.status === "rejected" && !hasPrimaryFailure) {
+            cleanupErrors.push(
+              new Error("Lease B acquisition failed during cleanup.", {
+                cause: leaseBOutcome.error,
+              }),
+            );
+          }
+        }
+
+        if (leaseB) {
+          try {
+            leaseBReleasePromise ??= leaseB.release();
+            let releaseOutcome = await settleWithin(leaseBReleasePromise);
+            if (releaseOutcome.status === "timed_out") {
+              cleanupErrors.push(new Error("Lease B release timed out."));
+              discardPoolClients(
+                leasePoolB,
+                "Lease B release cleanup timed out; closing its session.",
+              );
+              releaseOutcome = await settleWithin(leaseBReleasePromise);
+            }
+            if (releaseOutcome.status === "rejected") {
+              cleanupErrors.push(
+                new Error("Lease B release failed.", { cause: releaseOutcome.error }),
+              );
+            } else if (releaseOutcome.status === "timed_out") {
+              cleanupErrors.push(
+                new Error("Lease B release remained unresolved after client disposal."),
+              );
+            }
+            leaseB = undefined;
+          } catch (error) {
+            cleanupErrors.push(new Error("Lease B release failed.", { cause: error }));
+            discardPoolClients(
+              leasePoolB,
+              "Lease B release threw; closing its session.",
+            );
+          }
+        }
+
+        if (roomId && setupPool) {
+          try {
+            const deleteFixture = () =>
+              setupPool!.pool.query(
+                "DELETE FROM public.rooms WHERE id = $1",
+                [roomId],
+              );
+            let deleteOutcome = await settleWithin(deleteFixture());
+            if (deleteOutcome.status !== "fulfilled") {
+              cleanupErrors.push(
+                new Error("Fixture deletion failed or timed out.", {
+                  cause: deleteOutcome.status === "rejected"
+                    ? deleteOutcome.error
+                    : undefined,
+                }),
+              );
+              discardPoolClients(
+                setupPool,
+                "Fixture deletion did not settle; discarding active setup clients.",
+              );
+              deleteOutcome = await settleWithin(deleteFixture());
+              if (deleteOutcome.status !== "fulfilled") {
+                cleanupErrors.push(
+                  new Error("Fixture deletion remained unsuccessful after client disposal.", {
+                    cause: deleteOutcome.status === "rejected"
+                      ? deleteOutcome.error
+                      : undefined,
+                  }),
+                );
+              } else {
+                fixtureCleanupComplete = true;
+              }
+            } else {
+              fixtureCleanupComplete = true;
+            }
+          } catch (error) {
+            cleanupErrors.push(new Error("Fixture deletion failed.", { cause: error }));
+          }
+        }
+      } catch (error) {
+        cleanupErrors.push(
+          new Error("Unexpected fencing-test cleanup error.", { cause: error }),
+        );
+      } finally {
+        if (roomId && setupPool && !fixtureCleanupComplete) {
+          try {
+            const deleteFixture = () =>
+              setupPool!.pool.query(
+                "DELETE FROM public.rooms WHERE id = $1",
+                [roomId],
+              );
+            let deleteOutcome = await settleWithin(deleteFixture());
+            if (deleteOutcome.status !== "fulfilled") {
+              discardPoolClients(
+                setupPool,
+                "Final fixture deletion did not settle; discarding setup clients.",
+              );
+              deleteOutcome = await settleWithin(deleteFixture());
+            }
+            if (deleteOutcome.status === "fulfilled") {
+              fixtureCleanupComplete = true;
+            } else {
+              cleanupErrors.push(
+                new Error("Final fixture deletion failed or timed out.", {
+                  cause: deleteOutcome.status === "rejected"
+                    ? deleteOutcome.error
+                    : undefined,
+                }),
+              );
+            }
+          } catch (error) {
+            cleanupErrors.push(
+              new Error("Final fixture deletion failed.", { cause: error }),
+            );
+          }
+        }
+        for (const tracked of trackedPools) {
+          if (tracked.activeClients.size > 0) {
+            cleanupErrors.push(
+              ...discardTrackedClients(
+                tracked,
+                `Discarding active ${tracked.label} clients before pool shutdown.`,
+              ),
+            );
+          }
+        }
+        for (const tracked of trackedPools) {
+          try {
+            const endPromise = tracked.pool.end();
+            let endOutcome = await settleWithin(endPromise);
+            if (endOutcome.status === "timed_out") {
+              cleanupErrors.push(
+                new Error(`${tracked.label} pool shutdown timed out; discarding clients.`),
+              );
+              cleanupErrors.push(
+                ...discardTrackedClients(
+                  tracked,
+                  `${tracked.label} shutdown timed out; destroying remaining clients.`,
+                ),
+              );
+              endOutcome = await settleWithin(endPromise);
+            }
+            if (endOutcome.status === "rejected") {
+              cleanupErrors.push(
+                new Error(`${tracked.label} pool shutdown failed.`, {
+                  cause: endOutcome.error,
+                }),
+              );
+            } else if (endOutcome.status === "timed_out") {
+              cleanupErrors.push(
+                new Error(`${tracked.label} pool shutdown remained unresolved.`),
+              );
+            }
+          } catch (error) {
+            cleanupErrors.push(
+              new Error(`${tracked.label} pool shutdown failed.`, { cause: error }),
+            );
+          }
+        }
+      }
+    };
+
+    const runScenario = async (): Promise<void> => {
+      leasePoolA = createPool("lease-A", 1);
+      leasePoolB = createPool("lease-B", 1);
+      setupPool = createPool("fixture-and-observer", 4);
+      mutationPool = createPool("old-owner-mutation", 1);
+
+      const leaseAPromise = acquireRoomRuntimeLease(leasePoolA.pool).then((lease) => {
+        leaseA = lease;
+        return lease;
+      });
+      void leaseAPromise.catch(() => undefined);
+      leaseA = await awaitOperation(leaseAPromise, "Lease A acquisition");
+      const epochA = leaseA.fencingEpoch;
+      const setupRepository = createTestRepository(setupPool.pool, epochA);
+      const oldRepository = createTestRepository(mutationPool.pool, epochA);
+      const roomCode = randomUUID()
+        .replace(/-/g, "")
+        .split("")
+        .map((character) =>
+          String.fromCharCode(65 + (Number.parseInt(character, 16) % 26)),
+        )
+        .join("")
+        .slice(0, 4);
+      const input = createInput(
+        randomUUID(),
+        randomUUID(),
+        roomCode,
+        {
+          gameMode: "impostor-classic",
+          maxPlayers: 4,
+          isPrivate: false,
+          classicImpostor: {
+            impostorCount: DEFAULT_IMPOSTOR_COUNT,
+            discussionDurationSeconds: DEFAULT_DISCUSSION_DURATION_SECONDS,
+            votingDurationSeconds: DEFAULT_VOTING_DURATION_SECONDS,
+          },
+        },
+      );
+      roomId = input.roomId;
+      await awaitOperation(
+        setupRepository.createRoomWithHost(input),
+        "Room fixture creation",
+      );
+
+      lockBlocker = await awaitOperation(
+        setupPool.pool.connect(),
+        "Room-lock blocker connection",
+      );
+      await awaitOperation(lockBlocker.query("BEGIN"), "Blocker transaction start");
+      blockerTransactionOpen = true;
+      await awaitOperation(
+        lockBlocker.query(
+          "SELECT id FROM public.rooms WHERE id = $1 FOR UPDATE",
+          [input.roomId],
+        ),
+        "Blocker room lock",
+      );
+
+      mutationPromise = oldRepository.updateWaitingRoomSettings({
+        roomCode: input.roomCode,
+        requestingPlayerId: input.hostPlayerId,
+        settings: {
+          ...input.settings,
+          maxPlayers: 5,
+        },
+      });
+      void mutationPromise.catch(() => undefined);
+
+      const waitForLockWait = async (needle: string): Promise<void> => {
+        const deadline = Date.now() + FENCING_TEST_OPERATION_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+          const remaining = deadline - Date.now();
+          const waiting = await awaitOperation(
+            setupPool!.pool.query<{ pid: number }>(
+              `SELECT pid
+               FROM pg_stat_activity
+               WHERE datname = current_database()
+                 AND wait_event_type = 'Lock'
+                 AND query LIKE $1`,
+              [`%${needle}%`],
+            ),
+            `Waiting for PostgreSQL lock: ${needle}`,
+            remaining,
+          );
+          if (waiting.rowCount && waiting.rowCount > 0) {
+            return;
+          }
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(10, Math.max(1, remaining))),
+          );
+        }
+        assert.fail(`No PostgreSQL lock wait observed for ${needle}.`);
+      };
+
+      await waitForLockWait("FROM public.rooms");
+      leaseAReleasePromise = leaseA.release();
+      const leaseARelease = await settleWithin(leaseAReleasePromise);
+      if (leaseARelease.status === "timed_out") {
+        discardPoolClients(
+          leasePoolA,
+          "Lease A release timed out during handover; destroying its session.",
+        );
+        const retry = await settleWithin(leaseAReleasePromise);
+        if (retry.status === "rejected") {
+          throw retry.error;
+        }
+        if (retry.status === "timed_out") {
+          throw new Error("Lease A could not be released after its session was destroyed.");
+        }
+      } else if (leaseARelease.status === "rejected") {
+        throw leaseARelease.error;
+      }
+      leaseA = undefined;
+
+      let leaseBResolved = false;
+      leaseBPromise = acquireRoomRuntimeLease(leasePoolB.pool).then((lease) => {
+        leaseB = lease;
+        leaseBResolved = true;
+        return lease;
+      });
+      void leaseBPromise.catch(() => undefined);
+      await waitForLockWait("UPDATE public.room_runtime_fencing");
+      assert.equal(leaseBResolved, false);
+
+      const blocker = lockBlocker;
+      await awaitOperation(blocker.query("COMMIT"), "Blocker transaction commit");
+      blockerTransactionOpen = false;
+      lockBlocker = undefined;
+      blocker.release();
+
+      const oldMutationResult = await awaitOperation(
+        mutationPromise,
+        "Old-owner mutation completion",
+      );
+      assert.equal(oldMutationResult.version, "2");
+      leaseB = await awaitOperation(leaseBPromise, "Lease B acquisition");
+      assert.ok(BigInt(leaseB.fencingEpoch) > BigInt(epochA));
+
+      const newRepository = createTestRepository(setupPool.pool, leaseB.fencingEpoch);
+      await awaitOperation(
+        assert.rejects(
+          oldRepository.updateWaitingRoomSettings({
+            roomCode: input.roomCode,
+            requestingPlayerId: input.hostPlayerId,
+            settings: {
+              ...input.settings,
+              maxPlayers: 6,
+            },
+          }),
+          RoomRuntimeFencingError,
+        ),
+        "Old-owner write rejection",
+      );
+      const afterStaleAttempt = await awaitOperation(
+        setupPool.pool.query<{
+          max_players: number;
+          version: string;
+        }>(
+          "SELECT max_players, version::text FROM public.rooms WHERE id = $1",
+          [input.roomId],
+        ),
+        "Stale-write state read",
+      );
+      assert.deepEqual(afterStaleAttempt.rows[0], {
+        max_players: 5,
+        version: "2",
+      });
+
+      const newMutation = await awaitOperation(
+        newRepository.updateWaitingRoomSettings({
+          roomCode: input.roomCode,
+          requestingPlayerId: input.hostPlayerId,
+          settings: {
+            ...input.settings,
+            maxPlayers: 6,
+          },
+        }),
+        "New-owner mutation",
+      );
+      assert.equal(newMutation.version, "3");
+
+      assert.throws(
+        () => oldRepository.setRuntimeFencingEpoch(leaseB!.fencingEpoch),
+        /already been assigned/,
+      );
+      await awaitOperation(
+        assert.rejects(
+          oldRepository.updateWaitingRoomSettings({
+            roomCode: input.roomCode,
+            requestingPlayerId: input.hostPlayerId,
+            settings: {
+              ...input.settings,
+              maxPlayers: 7,
+            },
+          }),
+          RoomRuntimeFencingError,
+        ),
+        "Old-owner write rejection after epoch reassignment attempt",
+      );
+
+      await awaitOperation(
+        newRepository.prepareForRuntimeRecovery({
+          now: new Date(),
+          reconnectGracePeriodMs: 60_000,
+        }),
+        "New-owner runtime recovery",
+      );
+      const postRecoveryMutation = await awaitOperation(
+        newRepository.updateWaitingRoomSettings({
+          roomCode: input.roomCode,
+          requestingPlayerId: input.hostPlayerId,
+          settings: {
+            ...input.settings,
+            maxPlayers: 7,
+          },
+        }),
+        "New-owner mutation after recovery",
+      );
+      assert.ok(BigInt(postRecoveryMutation.version) > BigInt(newMutation.version));
+      await awaitOperation(
+        assert.rejects(
+          oldRepository.updateWaitingRoomSettings({
+            roomCode: input.roomCode,
+            requestingPlayerId: input.hostPlayerId,
+            settings: {
+              ...input.settings,
+              maxPlayers: 8,
+            },
+          }),
+          RoomRuntimeFencingError,
+        ),
+        "Old-owner write rejection after recovery",
+      );
+    };
+
+    try {
+      await runScenario();
+    } catch (error) {
+      primaryFailure = error;
+      hasPrimaryFailure = true;
+    }
+
+    await cleanup();
+    if (hasPrimaryFailure) {
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError(
+          [primaryFailure, ...cleanupErrors],
+          "Database fencing scenario failed and cleanup reported additional errors.",
+          { cause: primaryFailure },
+        );
+      }
+      throw primaryFailure;
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(
+        cleanupErrors,
+        "Database fencing integration test cleanup failed.",
+      );
+    }
+  },
+);
+
 test("PostgresRoomRepository discovers and removes due disconnected members", async (t) => {
   const pool = createTestPool(6);
   const suiteLease = await acquireRoomRuntimeLease(pool);
@@ -4418,7 +4902,7 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
     );
   };
 
-  await t.test("lists only due active disconnected members in deterministic order and respects its limit", async () => {
+  await t.test("lists only due active disconnected members in deterministic order and respects its limit", async (st) => {
     const now = new Date(Date.now() + 1_000);
     const dueDeadline = new Date(now.getTime() - 1_000);
     const first = await makeFixture(1, { deadline: dueDeadline });
@@ -4457,6 +4941,7 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
       "UPDATE public.rooms SET lifecycle_status = 'expired' WHERE id = $1",
       [expired.roomId],
     );
+    st.after(() => restoreDisconnectedDeadlineConstraint(pool));
     await setLegacyDeadlineNull(noDeadline);
     await repository.leaveRoom(leaveInput(removed.roomCode, removed.playerId));
 
@@ -5154,24 +5639,50 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
 
     await t.test("removes final overdue Manhunt member and cascades its boundary", async () => {
       const fixture = await makeFixture(3, "waiting", true);
+      const firstMemberId = "93000000-0000-4000-8000-000000000003";
+      const secondMemberId = "94000000-0000-4000-8000-000000000003";
+      await addActiveMember(
+        pool,
+        fixture.roomId,
+        firstMemberId,
+        "connected",
+        "First Overdue Member",
+      );
+      await addActiveMember(
+        pool,
+        fixture.roomId,
+        secondMemberId,
+        "connected",
+        "Second Overdue Member",
+      );
       const recoveryNow = new Date();
+      const overdueDeadline = new Date(recoveryNow.getTime() - 1_000);
       await markDisconnectedWithDeadline(
         fixture,
         fixture.hostPlayerId,
-        new Date(recoveryNow.getTime() - 1_000),
+        overdueDeadline,
       );
+      await markDisconnectedWithDeadline(fixture, firstMemberId, overdueDeadline);
+      await markDisconnectedWithDeadline(fixture, secondMemberId, overdueDeadline);
 
       const summary = await recover(recoveryNow);
-      assert.equal(summary.alreadyOverdueMembershipsRemoved, 1);
+      assert.equal(summary.alreadyOverdueMembershipsRemoved, 3);
       assert.equal(summary.emptyWaitingRoomsDeleted, 1);
       assert.deepEqual(summary.deletedRooms, [{
         roomId: fixture.roomId,
         roomCode: fixture.roomCode,
       }]);
       await assertNoRoomArtifacts(pool, fixture.roomId, fixture.hostPlayerId);
+      await assertNoRoomArtifacts(pool, fixture.roomId, firstMemberId);
+      await assertNoRoomArtifacts(pool, fixture.roomId, secondMemberId);
+
+      const retry = await recover(recoveryNow);
+      assert.equal(retry.alreadyOverdueMembershipsRemoved, 0);
+      assert.equal(retry.emptyWaitingRoomsDeleted, 0);
+      assert.deepEqual(retry.deletedRooms, []);
     });
 
-    await t.test("removes legacy disconnected members without granting grace", async (st) => {
+    await t.test("removes legacy disconnected members without granting grace across reused room codes", async (st) => {
       const historical = await makeFixture(40);
       await pool.query(
         `UPDATE public.rooms
@@ -5185,7 +5696,10 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
         false,
         historical.roomCode,
       );
-      const legacyPlayerId = "93000000-0000-4000-8000-000000000004";
+      const legacyPlayerIds = [
+        "93000000-0000-4000-8000-000000000004",
+        "94000000-0000-4000-8000-000000000004",
+      ];
       const historicalBefore = await pool.query(
         `SELECT r.lifecycle_status, r.game_status, r.host_player_id::text,
                 r.version::text, rp.player_id::text, rp.membership_status,
@@ -5198,28 +5712,31 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
          ORDER BY rp.player_id`,
         [historical.roomId],
       );
-      await addActiveMember(
-        pool,
-        fixture.roomId,
-        legacyPlayerId,
-        "connected",
-        "Legacy Member",
-      );
-      await repository.markDisconnected(
-        markDisconnectedInput(
-          fixture.roomCode,
-          legacyPlayerId,
-          new Date(Date.now() + 10 * 60 * 1000),
-        ),
-      );
+      st.after(() => restoreDisconnectedDeadlineConstraint(pool));
+      for (const [index, playerId] of legacyPlayerIds.entries()) {
+        await addActiveMember(
+          pool,
+          fixture.roomId,
+          playerId,
+          "connected",
+          `Legacy Member ${index}`,
+        );
+        await repository.markDisconnected(
+          markDisconnectedInput(
+            fixture.roomCode,
+            playerId,
+            new Date(Date.now() + 10 * 60 * 1000),
+          ),
+        );
+      }
       await pool.query(
         "ALTER TABLE public.room_players DROP CONSTRAINT IF EXISTS room_players_disconnected_deadline_required",
       );
       await pool.query(
         `UPDATE public.room_players
          SET reconnect_deadline_at = NULL
-         WHERE room_id = $1 AND player_id = $2`,
-        [fixture.roomId, legacyPlayerId],
+         WHERE room_id = $1 AND player_id = ANY($2::uuid[])`,
+        [fixture.roomId, legacyPlayerIds],
       );
       await pool.query(
         `ALTER TABLE public.room_players
@@ -5230,39 +5747,30 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
            OR reconnect_deadline_at IS NOT NULL
          ) NOT VALID`,
       );
-      st.after(async () => {
-        await pool.query(
-          "ALTER TABLE public.room_players DROP CONSTRAINT IF EXISTS room_players_disconnected_deadline_required",
-        );
-        await pool.query(
-          `ALTER TABLE public.room_players
-           ADD CONSTRAINT room_players_disconnected_deadline_required
-           CHECK (
-             membership_status <> 'active'
-             OR connection_status <> 'disconnected'
-             OR reconnect_deadline_at IS NOT NULL
-           ) NOT VALID`,
-        );
-      });
 
       const summary = await recover();
-      assert.equal(summary.legacyDisconnectedMembershipsRemoved, 1);
+      assert.equal(summary.legacyDisconnectedMembershipsRemoved, 2);
       const state = await pool.query<{
+        player_id: string;
         membership_status: string;
         reconnect_token_hash: Buffer | null;
         reconnect_deadline_at: Date | null;
         disconnect_generation: string;
       }>(
-        `SELECT membership_status, reconnect_token_hash,
+        `SELECT player_id::text, membership_status, reconnect_token_hash,
                 reconnect_deadline_at, disconnect_generation::text
          FROM public.room_players
-         WHERE room_id = $1 AND player_id = $2`,
-        [fixture.roomId, legacyPlayerId],
+         WHERE room_id = $1 AND player_id = ANY($2::uuid[])
+         ORDER BY player_id`,
+        [fixture.roomId, legacyPlayerIds],
       );
-      assert.equal(state.rows[0]?.membership_status, "removed");
-      assert.equal(state.rows[0]?.reconnect_token_hash, null);
-      assert.equal(state.rows[0]?.reconnect_deadline_at, null);
-      assert.equal(state.rows[0]?.disconnect_generation, "1");
+      assert.equal(state.rows.length, legacyPlayerIds.length);
+      for (const member of state.rows) {
+        assert.equal(member.membership_status, "removed");
+        assert.equal(member.reconnect_token_hash, null);
+        assert.equal(member.reconnect_deadline_at, null);
+        assert.equal(member.disconnect_generation, "1");
+      }
       assert.deepEqual(
         (await pool.query(
           `SELECT r.lifecycle_status, r.game_status, r.host_player_id::text,
@@ -5278,6 +5786,282 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
         )).rows,
         historicalBefore.rows,
       );
+    });
+
+    await t.test("removes legacy Manhunt members and cleans up only the replacement boundary", async (st) => {
+      const historical = await makeFixture(46, "waiting", true);
+      await pool.query(
+        `UPDATE public.rooms
+         SET lifecycle_status = 'closed', host_player_id = NULL
+         WHERE id = $1`,
+        [historical.roomId],
+      );
+      const fixture = await makeFixture(
+        47,
+        "waiting",
+        true,
+        historical.roomCode,
+      );
+      const secondLegacyPlayerId = "94000000-0000-4000-8000-000000000047";
+      const readPrivateBoundary = (roomId: string) =>
+        pool.query<{
+          room_id: string;
+          room_game_mode: string;
+          center_latitude: string;
+          center_longitude: string;
+          radius_meters: string;
+          created_at: Date;
+          updated_at: Date;
+        }>(
+          `SELECT room_id::text, room_game_mode,
+                  center_latitude::text, center_longitude::text,
+                  radius_meters::text, created_at, updated_at
+           FROM public.room_private_manhunt_boundaries
+           WHERE room_id = $1`,
+          [roomId],
+        );
+      await addActiveMember(
+        pool,
+        fixture.roomId,
+        secondLegacyPlayerId,
+        "connected",
+        "Legacy Manhunt Member",
+      );
+      const legacyPlayerIds = [fixture.hostPlayerId, secondLegacyPlayerId];
+      const historicalBefore = await pool.query<{
+        lifecycle_status: string;
+        game_status: string;
+        version: string;
+        host_player_id: string | null;
+        member_count: number;
+        boundary_count: number;
+      }>(
+        `SELECT r.lifecycle_status, r.game_status, r.version::text,
+                r.host_player_id::text,
+                (SELECT count(*)::int FROM public.room_players AS rp
+                 WHERE rp.room_id = r.id) AS member_count,
+                (SELECT count(*)::int
+                 FROM public.room_private_manhunt_boundaries AS boundary
+                 WHERE boundary.room_id = r.id) AS boundary_count
+         FROM public.rooms AS r
+         WHERE r.id = $1`,
+        [historical.roomId],
+      );
+      const historicalBoundaryBefore = await readPrivateBoundary(historical.roomId);
+      assert.equal(historicalBoundaryBefore.rowCount, 1);
+      const futureDeadline = new Date(Date.now() + 10 * 60 * 1000);
+      await markDisconnectedWithDeadline(
+        fixture,
+        fixture.hostPlayerId,
+        futureDeadline,
+      );
+      await markDisconnectedWithDeadline(
+        fixture,
+        secondLegacyPlayerId,
+        futureDeadline,
+      );
+
+      st.after(() => restoreDisconnectedDeadlineConstraint(pool));
+      await pool.query(
+        "ALTER TABLE public.room_players DROP CONSTRAINT room_players_disconnected_deadline_required",
+      );
+      await pool.query(
+        `UPDATE public.room_players
+         SET reconnect_deadline_at = NULL
+         WHERE room_id = $1 AND player_id = ANY($2::uuid[])`,
+        [fixture.roomId, legacyPlayerIds],
+      );
+      await pool.query(
+        `ALTER TABLE public.room_players
+         ADD CONSTRAINT room_players_disconnected_deadline_required
+         CHECK (
+           membership_status <> 'active'
+           OR connection_status <> 'disconnected'
+           OR reconnect_deadline_at IS NOT NULL
+         ) NOT VALID`,
+      );
+
+      const targetBoundaryBefore = await readPrivateBoundary(fixture.roomId);
+      assert.equal(targetBoundaryBefore.rowCount, 1);
+      assert.deepEqual(
+        {
+          room_id: targetBoundaryBefore.rows[0]?.room_id,
+          room_game_mode: targetBoundaryBefore.rows[0]?.room_game_mode,
+          center_latitude: targetBoundaryBefore.rows[0]?.center_latitude,
+          center_longitude: targetBoundaryBefore.rows[0]?.center_longitude,
+          radius_meters: targetBoundaryBefore.rows[0]?.radius_meters,
+        },
+        {
+          room_id: fixture.roomId,
+          room_game_mode: "manhunt",
+          center_latitude: "10",
+          center_longitude: "20",
+          radius_meters: "300",
+        },
+      );
+
+      const recoveryNow = new Date();
+      const summary = await recover(recoveryNow);
+      assert.equal(summary.legacyDisconnectedMembershipsRemoved, 2);
+      assert.equal(summary.emptyWaitingRoomsDeleted, 1);
+      assert.deepEqual(summary.deletedRooms, [{
+        roomId: fixture.roomId,
+        roomCode: fixture.roomCode,
+      }]);
+      const targetBoundaryAfter = await readPrivateBoundary(fixture.roomId);
+      assert.equal(targetBoundaryAfter.rowCount, 0);
+      assert.deepEqual(targetBoundaryAfter.rows, []);
+      await assertNoRoomArtifacts(pool, fixture.roomId, fixture.hostPlayerId);
+      await assertNoRoomArtifacts(pool, fixture.roomId, secondLegacyPlayerId);
+      assert.deepEqual(
+        (await pool.query(
+          `SELECT r.lifecycle_status, r.game_status, r.version::text,
+                  r.host_player_id::text,
+                  (SELECT count(*)::int FROM public.room_players AS rp
+                   WHERE rp.room_id = r.id) AS member_count,
+                  (SELECT count(*)::int
+                   FROM public.room_private_manhunt_boundaries AS boundary
+                   WHERE boundary.room_id = r.id) AS boundary_count
+           FROM public.rooms AS r
+           WHERE r.id = $1`,
+          [historical.roomId],
+        )).rows,
+        historicalBefore.rows,
+      );
+      assert.equal(historicalBefore.rows[0]?.boundary_count, 1);
+      assert.deepEqual(
+        (await readPrivateBoundary(historical.roomId)).rows,
+        historicalBoundaryBefore.rows,
+      );
+
+      const retry = await recover(recoveryNow);
+      assert.equal(retry.legacyDisconnectedMembershipsRemoved, 0);
+      assert.equal(retry.emptyWaitingRoomsDeleted, 0);
+      assert.deepEqual(retry.deletedRooms, []);
+      assert.deepEqual(
+        (await readPrivateBoundary(historical.roomId)).rows,
+        historicalBoundaryBefore.rows,
+      );
+    });
+
+    await t.test("does not remove a member from a replacement room with the same code", async () => {
+      const fixture = await makeFixture(43);
+      const recoveryNow = new Date();
+      await markDisconnectedWithDeadline(
+        fixture,
+        fixture.hostPlayerId,
+        new Date(recoveryNow.getTime() - 1_000),
+      );
+      const originalRemove = repository.removeDisconnectedPlayer.bind(repository);
+      let removalResult:
+        | Awaited<ReturnType<PostgresRoomRepository["removeDisconnectedPlayer"]>>
+        | undefined;
+      repository.removeDisconnectedPlayer = async (input) => {
+        repository.removeDisconnectedPlayer = originalRemove;
+        await cleanupRoom(pool, fixture.roomId);
+        const replacementRoomId = "91000000-0000-4000-8000-000000000044";
+        await seedRoom(
+          repository,
+          replacementRoomId,
+          fixture.hostPlayerId,
+          fixture.roomCode,
+          fixture.settings,
+        );
+        roomIds.push(replacementRoomId);
+        removalResult = await originalRemove(input);
+        return removalResult;
+      };
+
+      let summary;
+      try {
+        summary = await recover(recoveryNow);
+      } finally {
+        repository.removeDisconnectedPlayer = originalRemove;
+      }
+      assert.deepEqual(removalResult, {
+        status: "stale",
+        roomCode: fixture.roomCode,
+        playerId: fixture.hostPlayerId,
+        reason: "room_id_mismatch",
+      });
+      assert.equal(summary.alreadyOverdueMembershipsRemoved, 0);
+      const replacement = await pool.query<{
+        room_id: string;
+        lifecycle_status: string;
+        version: number;
+        host_player_id: string;
+        membership_status: string;
+        connection_status: string;
+      }>(
+        `SELECT r.id::text AS room_id, r.lifecycle_status, r.version::int,
+                r.host_player_id::text, rp.membership_status,
+                rp.connection_status
+         FROM public.rooms AS r
+         JOIN public.room_players AS rp ON rp.room_id = r.id
+         WHERE r.room_code = $1 AND rp.player_id = $2`,
+        [fixture.roomCode, fixture.hostPlayerId],
+      );
+      assert.deepEqual(replacement.rows[0], {
+        room_id: "91000000-0000-4000-8000-000000000044",
+        lifecycle_status: "active",
+        version: 1,
+        host_player_id: fixture.hostPlayerId,
+        membership_status: "active",
+        connection_status: "connected",
+      });
+    });
+
+    await t.test("does not remove an overdue member after its room version changes", async () => {
+      const fixture = await makeFixture(45);
+      const recoveryNow = new Date();
+      await markDisconnectedWithDeadline(
+        fixture,
+        fixture.hostPlayerId,
+        new Date(recoveryNow.getTime() - 1_000),
+      );
+      const originalRemove = repository.removeDisconnectedPlayer.bind(repository);
+      let removalResult:
+        | Awaited<ReturnType<PostgresRoomRepository["removeDisconnectedPlayer"]>>
+        | undefined;
+      repository.removeDisconnectedPlayer = async (input) => {
+        repository.removeDisconnectedPlayer = originalRemove;
+        await pool.query(
+          "UPDATE public.rooms SET version = version + 1 WHERE id = $1",
+          [fixture.roomId],
+        );
+        removalResult = await originalRemove(input);
+        return removalResult;
+      };
+
+      let summary;
+      try {
+        summary = await recover(recoveryNow);
+      } finally {
+        repository.removeDisconnectedPlayer = originalRemove;
+      }
+      assert.deepEqual(removalResult, {
+        status: "stale",
+        roomCode: fixture.roomCode,
+        playerId: fixture.hostPlayerId,
+        reason: "version_mismatch",
+      });
+      assert.equal(summary.alreadyOverdueMembershipsRemoved, 0);
+      const state = await pool.query<{
+        version: number;
+        membership_status: string;
+        connection_status: string;
+      }>(
+        `SELECT r.version::int, rp.membership_status, rp.connection_status
+         FROM public.rooms AS r
+         JOIN public.room_players AS rp ON rp.room_id = r.id
+         WHERE r.id = $1 AND rp.player_id = $2`,
+        [fixture.roomId, fixture.hostPlayerId],
+      );
+      assert.deepEqual(state.rows[0], {
+        version: 3,
+        membership_status: "active",
+        connection_status: "disconnected",
+      });
     });
 
     await t.test("closes starting, in-progress, and finished rooms without claiming completion", async () => {
@@ -5570,7 +6354,7 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
     });
   });
 
-  await t.test("missing rooms, missing memberships, inactive rooms and connected members are stale", async () => {
+  await t.test("missing rooms, missing memberships, inactive rooms and connected members are stale", async (st) => {
     const now = new Date(Date.now() + 1_000);
     assert.equal(
       (await remove(
@@ -5598,6 +6382,7 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
     assert.equal((await remove(inactive, "1", now)).status, "stale");
 
     const noDeadline = await makeFixture(21, { deadline: new Date(now.getTime() - 1_000) });
+    st.after(() => restoreDisconnectedDeadlineConstraint(pool));
     await setLegacyDeadlineNull(noDeadline);
     assert.equal((await remove(noDeadline, "1", now)).status, "stale");
 

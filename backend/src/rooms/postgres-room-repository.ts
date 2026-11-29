@@ -718,6 +718,22 @@ export class PostgresRoomRepository {
     return result.rows[0];
   }
 
+  private async readActiveWaitingRoomVersion(
+    roomId: string,
+    roomCode: RoomCode,
+  ): Promise<string | undefined> {
+    const result = await this.pool.query<{ version: string }>(
+      `SELECT version::text
+       FROM public.rooms
+       WHERE id = $1
+         AND room_code = $2
+         AND lifecycle_status = 'active'
+         AND game_status = 'waiting'`,
+      [roomId, roomCode],
+    );
+    return result.rows[0]?.version;
+  }
+
   async listDueWaitingRoomExpirations(
     limit = MAX_ROOM_EXPIRATION_BATCH_SIZE,
   ): Promise<DueWaitingRoomExpiration[]> {
@@ -1021,11 +1037,19 @@ export class PostgresRoomRepository {
       [input.now],
     );
     for (const member of overdueMembers.rows) {
+      const expectedVersion = await this.readActiveWaitingRoomVersion(
+        member.room_id,
+        member.room_code,
+      );
+      if (expectedVersion === undefined) {
+        continue;
+      }
       const result = await this.removeDisconnectedPlayer({
         roomCode: member.room_code,
         playerId: member.player_id,
         expectedDisconnectGeneration: member.disconnect_generation,
         expectedRoomId: member.room_id,
+        expectedVersion,
         now: input.now,
       });
       if (result.status === "removed" || result.status === "room_deleted") {
@@ -1118,11 +1142,19 @@ export class PostgresRoomRepository {
         continue;
       }
 
+      const expectedVersion = await this.readActiveWaitingRoomVersion(
+        member.room_id,
+        member.room_code,
+      );
+      if (expectedVersion === undefined) {
+        continue;
+      }
       const result = await this.removeDisconnectedPlayer({
         roomCode: member.room_code,
         playerId: member.player_id,
         expectedDisconnectGeneration: member.disconnect_generation,
         expectedRoomId: member.room_id,
+        expectedVersion,
         now: input.now,
       });
       if (result.status === "removed" || result.status === "room_deleted") {
