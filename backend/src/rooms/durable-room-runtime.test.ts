@@ -2181,7 +2181,7 @@ test(
     );
     const reconnectRejection = assert.rejects(
       reconnectDuringTimeout,
-      (error) => error instanceof AppError && error.code === "NOT_AUTHORIZED",
+      (error) => error instanceof AppError && error.code === "GAME_NOT_ACTIVE",
     );
     await waitForNextEventLoopTurn();
     await raceLockClient.query("COMMIT");
@@ -2190,11 +2190,32 @@ test(
     await reconnectRejection;
     const raceRemoval = await raceTimeout;
     assert.ok(raceRemoval && !("retryAt" in raceRemoval));
-    assert.equal(raceRemoval.deleted, true);
-    await waitForMembership(
+    assert.equal(raceRemoval.deleted, false);
+    const removedRaceGuest = await waitForMembership(
       raceRoom.room.code,
       racePlayer.playerId,
       (membership) => membership?.membership_status === "removed",
+    );
+    assert.equal(removedRaceGuest?.membership_status, "removed");
+    const survivingRaceHost = await waitForMembership(
+      raceRoom.room.code,
+      raceRoom.playerId,
+      (membership) =>
+        membership?.membership_status === "active"
+        && membership.connection_status === "disconnected",
+    );
+    assert.equal(survivingRaceHost?.membership_status, "active");
+    assert.equal(survivingRaceHost?.connection_status, "disconnected");
+    await assert.rejects(
+      servicesB.commands.reconnect(
+        {
+          roomCode: raceRoom.room.code,
+          playerId: racePlayer.playerId,
+          reconnectToken: racePlayer.reconnectToken,
+        },
+        "reconnect-after-timeout-removal",
+      ),
+      (error) => error instanceof AppError && error.code === "NOT_AUTHORIZED",
     );
 
     const lastMemberRemoval = await servicesB.commands.removeDisconnectedPlayer(
