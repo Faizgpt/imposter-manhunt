@@ -21,6 +21,7 @@ type EntrypointLog = {
   port?: number;
   signal?: NodeJS.Signals;
   error?: string;
+  failurePhase?: "startup_cleanup";
 };
 
 export interface BackendEntrypointDependencies {
@@ -65,6 +66,16 @@ function getErrorDetail(
     return "Durable backend operation failed.";
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+function getDurableStartupCleanupFailurePhase(
+  error: unknown,
+): "startup_cleanup" | undefined {
+  if (!(error instanceof Error)) {
+    return undefined;
+  }
+  const phase = Object.getOwnPropertyDescriptor(error, "phase")?.value;
+  return phase === "startup_cleanup" ? phase : undefined;
 }
 
 export function startBackendEntrypoint(
@@ -150,10 +161,14 @@ export function startBackendEntrypoint(
     } catch (error) {
       startupFailed = true;
       dependencies.setExitCode(1);
+      const failurePhase = config.roomRuntimeMode === "durable"
+        ? getDurableStartupCleanupFailurePhase(error)
+        : undefined;
       dependencies.log({
         level: "error",
         message: "Backend server failed to start.",
         error: getErrorDetail(error, config.roomRuntimeMode),
+        ...(failurePhase ? { failurePhase } : {}),
       });
       if (server) {
         try {

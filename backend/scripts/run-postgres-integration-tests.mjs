@@ -55,6 +55,7 @@ const testFiles = [
   "src/rooms/postgres-room-repository.test.ts",
   "src/rooms/durable-room-runtime.test.ts",
   "src/rooms/postgres-room-expiration.integration.test.ts",
+  "src/backend-entrypoint.postgres.integration.test.ts",
 ];
 for (const testFile of testFiles) {
   const result = spawnSync(

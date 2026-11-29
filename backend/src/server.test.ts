@@ -788,6 +788,72 @@ test("entrypoint contains durable startup and shutdown failures without logging 
   );
 });
 
+test("entrypoint safely identifies durable startup-cleanup failures", async () => {
+  const privateErrorMessage = "private startup cleanup database detail";
+  const startupCleanupError = Object.assign(
+    new Error(privateErrorMessage),
+    { phase: "startup_cleanup" as const },
+  );
+  const logs: Parameters<BackendEntrypointDependencies["log"]>[0][] = [];
+  const exitCodes: number[] = [];
+  let closeCount = 0;
+  const neverReturnedServer = {
+    async listen() {
+      throw new Error("The unreturned server must not listen.");
+    },
+    async close() {
+      closeCount += 1;
+    },
+  };
+  const unhandledRejections: unknown[] = [];
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandledRejection);
+
+  try {
+    const lifecycle = startBackendEntrypoint(
+      loadConfig({
+        ROOM_RUNTIME_MODE: "durable",
+        DATABASE_URL:
+          "postgresql://test-user:test-password@db.example.invalid/testdb",
+      }),
+      {
+        createMemoryServer() {
+          throw new Error("Memory factory must not run in durable mode.");
+        },
+        async createDurableServer() {
+          assert.equal(typeof neverReturnedServer.close, "function");
+          throw startupCleanupError;
+        },
+        registerSignalHandler() {},
+        log: (entry) => logs.push(entry),
+        setExitCode: (code) => exitCodes.push(code),
+      },
+    );
+
+    await lifecycle.startup;
+    await lifecycle.shutdown("SIGTERM");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const startupFailureLog = logs.find(
+      (entry) => entry.message === "Backend server failed to start.",
+    );
+    assert.ok(startupFailureLog);
+    assert.equal(startupFailureLog.failurePhase, "startup_cleanup");
+    assert.equal(startupFailureLog.error, "Durable backend operation failed.");
+    assert.equal(
+      JSON.stringify(startupFailureLog).includes(privateErrorMessage),
+      false,
+    );
+    assert.deepEqual(exitCodes, [1]);
+    assert.equal(closeCount, 0);
+    assert.deepEqual(unhandledRejections, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandledRejection);
+  }
+});
+
 test("normal server keeps room creation in memory without durable commands", async (t) => {
   const { server, url } = await createTestServer(t);
   assert.equal(server.getReadiness().durableRuntimeReadiness, "disabled");
