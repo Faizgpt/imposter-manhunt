@@ -619,6 +619,117 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
   });
 }
 
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  test(`entrypoint handles pending listen rejection during ${signal}`, async () => {
+    const events: string[] = [];
+    const logs: Parameters<BackendEntrypointDependencies["log"]>[0][] = [];
+    const exitCodes: number[] = [];
+    const listenStarted = deferred<void>();
+    let rejectListen!: (error: Error) => void;
+    const pendingListen = new Promise<
+      Awaited<ReturnType<BackendServer["listen"]>>
+    >((_resolve, reject) => {
+      rejectListen = reject;
+    });
+    const signalHandlers = new Map<NodeJS.Signals, () => void>();
+    let listenRejected = false;
+    let listenSucceeded = false;
+    let closeCount = 0;
+    const server: ReturnType<
+      BackendEntrypointDependencies["createMemoryServer"]
+    > = {
+      listen() {
+        events.push("listen-started");
+        listenStarted.resolve();
+        return pendingListen.then((address) => {
+          listenSucceeded = true;
+          return address;
+        });
+      },
+      async close() {
+        assert.equal(listenRejected, true);
+        assert.equal(listenSucceeded, false);
+        closeCount += 1;
+        events.push("close-after-listen-failure");
+      },
+    };
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    const unhandledRejections: unknown[] = [];
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+      const lifecycle = startBackendEntrypoint(loadConfig({}), {
+        createMemoryServer: () => server,
+        async createDurableServer() {
+          throw new Error("Durable factory must not run in memory mode.");
+        },
+        registerSignalHandler(registeredSignal, handler) {
+          signalHandlers.set(registeredSignal, handler);
+        },
+        log: (entry) => logs.push(entry),
+        setExitCode: (code) => exitCodes.push(code),
+      });
+
+      await listenStarted.promise;
+      assert.deepEqual(events, ["listen-started"]);
+      signalHandlers.get(signal)?.();
+      const shutdown = lifecycle.shutdown(signal);
+      let shutdownSettled = false;
+      const shutdownObserved = shutdown.then(
+        () => {
+          shutdownSettled = true;
+        },
+        () => {
+          shutdownSettled = true;
+        },
+      );
+      assert.equal(shutdownSettled, false);
+      assert.equal(closeCount, 0);
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(shutdownSettled, false);
+      assert.equal(closeCount, 0);
+
+      const listenError = new Error("simulated listen failure");
+      events.push("listen-rejected");
+      listenRejected = true;
+      rejectListen(listenError);
+      await Promise.all([lifecycle.startup, shutdown, shutdownObserved]);
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(shutdownSettled, true);
+      assert.deepEqual(events, [
+        "listen-started",
+        "listen-rejected",
+        "close-after-listen-failure",
+      ]);
+      assert.equal(closeCount, 1);
+      assert.equal(
+        logs.some((entry) => entry.message === "Backend server listening."),
+        false,
+      );
+      assert.equal(
+        logs.some(
+          (entry) =>
+            entry.message === "Backend server failed to start." &&
+            entry.error === listenError.message,
+        ),
+        true,
+      );
+      assert.equal(
+        logs.some((entry) => entry.message === "Backend server shutdown failed."),
+        false,
+      );
+      assert.deepEqual(exitCodes, [1]);
+      assert.deepEqual(unhandledRejections, []);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+}
+
 test("entrypoint contains durable startup and shutdown failures without logging credentials", async () => {
   const databaseUrl =
     "postgresql://test-user:do-not-log-this@db.example.invalid/testdb";
