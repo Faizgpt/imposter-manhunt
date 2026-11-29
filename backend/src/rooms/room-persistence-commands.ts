@@ -1189,6 +1189,10 @@ export class RoomPersistenceCommands {
     reconnectDeadlineAt: Date,
     now: Date,
   ): Promise<PlayerRemoval | DurableTimeoutRetry | undefined> {
+    if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+      throw new TypeError("Timeout time must be a valid date.");
+    }
+
     if (!this.coordinator.getMetadata(roomCode)) {
       if (this.rooms.getPublicRoom(roomCode)) {
         this.fenceRoom(roomCode);
@@ -1209,7 +1213,7 @@ export class RoomPersistenceCommands {
         playerId,
         disconnectGeneration,
         reconnectDeadlineAt,
-        new Date(),
+        now,
         expectedRoomId,
         reservation,
         attempt,

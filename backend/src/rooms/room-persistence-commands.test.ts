@@ -1822,6 +1822,7 @@ test("timeout removal uses persisted generation and deadline and applies the dat
   let hostId: PlayerId | undefined;
   let guestId: PlayerId | undefined;
   let deadline: Date | undefined;
+  let timeoutNow: Date | undefined;
   const commands = new RoomPersistenceCommands(
     rooms,
     {
@@ -1848,6 +1849,8 @@ test("timeout removal uses persisted generation and deadline and applies the dat
       },
       async removeDisconnectedPlayer(input: RemoveDisconnectedPlayerInput) {
         assert.ok(deadline);
+        assert.ok(timeoutNow);
+        assert.strictEqual(input.now, timeoutNow);
         assert.equal(input.expectedDisconnectGeneration, "1");
         assert.equal(input.expectedReconnectDeadlineAt?.getTime(), deadline.getTime());
         assert.equal(input.expectedVersion, "3");
@@ -1877,12 +1880,13 @@ test("timeout removal uses persisted generation and deadline and applies the dat
   assert.ok(disconnected?.reconnectDeadlineAt);
   assert.ok(deadline);
 
+  timeoutNow = new Date(deadline.getTime() + 1);
   const removed = await commands.removeDisconnectedPlayer(
     host.room.code,
     hostId!,
     "1",
     deadline,
-    new Date(deadline.getTime() + 1),
+    timeoutNow,
   );
   assert.ok(removed && !("retryAt" in removed));
   assert.equal(removed.deleted, false);
@@ -1890,6 +1894,19 @@ test("timeout removal uses persisted generation and deadline and applies the dat
   assert.equal(coordinator.getMetadata(host.room.code)?.version, "4");
   rooms.assertHost(host.room.code, "guest-socket");
   assert.equal(rooms.getPublicRoom(host.room.code)?.players.length, 1);
+
+  await assert.rejects(
+    commands.removeDisconnectedPlayer(
+      host.room.code,
+      hostId!,
+      "1",
+      deadline,
+      new Date(Number.NaN),
+    ),
+    (error: unknown) =>
+      error instanceof TypeError
+      && error.message === "Timeout time must be a valid date.",
+  );
 });
 
 test("timeout deletion removes runtime and coordinator metadata without a version", async () => {
