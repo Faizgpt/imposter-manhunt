@@ -2,6 +2,7 @@ import { joinRoomSchema } from "@impostor/api";
 import type {
   CreateRoomPayload,
   CreateRoomResponse,
+  GameStatus,
   GameSessionId,
   JoinRoomPayload,
   JoinRoomResponse,
@@ -754,8 +755,8 @@ export class RoomPersistenceCommands {
   private async transitionTerminalStatus(
     input: {
       roomCode: RoomCode;
-      expectedStatus: Room["gameStatus"];
-      nextStatus: Room["gameStatus"];
+      expectedStatus: GameStatus;
+      nextStatus: GameStatus;
       expectedCurrentGameId: GameSessionId | null;
       nextGameId: GameSessionId | null;
       initiatedBy:
@@ -824,8 +825,8 @@ export class RoomPersistenceCommands {
   private async reconcileTerminalTransition(
     input: {
       roomCode: RoomCode;
-      expectedStatus: Room["gameStatus"];
-      nextStatus: Room["gameStatus"];
+      expectedStatus: GameStatus;
+      nextStatus: GameStatus;
       expectedCurrentGameId: GameSessionId | null;
       nextGameId: GameSessionId | null;
       reservation: RoomGameStatusReservation;
@@ -928,7 +929,7 @@ export class RoomPersistenceCommands {
 
   async acquireGameStatusReservation(
     roomCode: RoomCode,
-    expectedStatus: Room["gameStatus"],
+    expectedStatus: GameStatus,
     expectedCurrentGameId: GameSessionId | null,
     hostSocketId?: string,
   ): Promise<RoomGameStatusReservation> {

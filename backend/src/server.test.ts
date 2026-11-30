@@ -3927,6 +3927,75 @@ test("HTTP health and room routes return structured public responses", async (t)
   assert.equal(server.roomService.getPublicRoom(createResult.data.room.code)?.hostId, createResult.data.playerId);
 });
 
+test("HTTP public lookup hides a room recovered as aborted", async (t) => {
+  const roomCode: RoomCode = "ABRT";
+  const roomId = "61000000-0000-4000-8000-000000000001";
+  const recoveredRoom: {
+    lifecycleStatus: "active" | "closed";
+    gameStatus: "in_progress" | "aborted";
+  } = {
+    lifecycleStatus: "active",
+    gameStatus: "in_progress",
+  };
+  const rooms = new RoomService();
+  const commands = new RoomPersistenceCommands(
+    rooms,
+    {
+      async createRoomWithHost() {
+        throw new Error("Unexpected room creation.");
+      },
+      async joinRoom() {
+        throw new Error("Unexpected room join.");
+      },
+    },
+    new RoomPersistenceCoordinator(),
+  );
+  class RecoveredAbortedRoomRepository extends ServerTestRepository {
+    override async prepareForRuntimeRecovery(): Promise<RuntimeRecoverySummary> {
+      recoveredRoom.lifecycleStatus = "closed";
+      recoveredRoom.gameStatus = "aborted";
+      return {
+        waitingRoomsPreserved: 0,
+        connectedMembershipsMarkedDisconnected: 0,
+        alreadyOverdueMembershipsRemoved: 0,
+        legacyDisconnectedMembershipsRemoved: 0,
+        nonWaitingRoomsClosed: 1,
+        emptyWaitingRoomsDeleted: 0,
+        closedRooms: [{ roomId, roomCode }],
+        deletedRooms: [],
+      };
+    }
+
+    override async loadRecoverableWaitingRooms() {
+      assert.deepEqual(recoveredRoom, {
+        lifecycleStatus: "closed",
+        gameStatus: "aborted",
+      });
+      return [];
+    }
+  }
+  const { url } = await createTestServer(t, {}, {
+    roomService: rooms,
+    roomPersistenceCommands: commands,
+    runtimeDependencies: {
+      createRepository: (pool) => new RecoveredAbortedRoomRepository(pool),
+    },
+  });
+
+  assert.deepEqual(recoveredRoom, {
+    lifecycleStatus: "closed",
+    gameStatus: "aborted",
+  });
+  const response = await fetch(`${url}/rooms/${roomCode}`);
+  assert.equal(response.status, 404);
+  assert.deepEqual(await response.json(), {
+    error: {
+      code: "ROOM_NOT_FOUND",
+      message: "Room does not exist.",
+    },
+  });
+});
+
 test("production enforces HTTPS and exact browser origins", async (t) => {
   const { url } = await createTestServer(t, {
     nodeEnv: "production",

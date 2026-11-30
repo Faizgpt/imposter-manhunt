@@ -12,6 +12,7 @@ export type ImpostorGameMode = Extract<
 >;
 
 export type GameStatus = "waiting" | "starting" | "in_progress" | "finished";
+export type RoomGameStatus = GameStatus | "aborted";
 export type ConnectionStatus = "connected" | "disconnected" | "reconnecting";
 export type PlayerStatus =
   | "waiting"
@@ -62,7 +63,7 @@ export interface Room {
   hostId: PlayerId;
   players: Player[];
   settings: PublicRoomSettings;
-  gameStatus: GameStatus;
+  gameStatus: RoomGameStatus;
   currentGameId?: GameSessionId;
   createdAt: ISODateString;
 }

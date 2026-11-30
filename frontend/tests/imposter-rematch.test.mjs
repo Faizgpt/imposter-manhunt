@@ -114,6 +114,19 @@ test("room updates return non-hosts to the same lobby and leave hosts to confirm
   );
 });
 
+test("aborted room updates are not treated as finished-game rematches", () => {
+  const abortedRoom = { ...waitingRoom, gameStatus: "aborted" };
+  assert.equal(
+    isNonHostImpostorRematchUpdate(
+      abortedRoom,
+      waitingRoom,
+      "guest-player",
+      true,
+    ),
+    false,
+  );
+});
+
 test("clearing Impostor game stores preserves room and player identity", () => {
   useRoomStore.getState().setSession(waitingRoom, "host-player");
   useClassicGameStore.setState({

@@ -1875,25 +1875,43 @@ test("PostgresRoomRepository creates a room and host atomically", async (t) => {
       });
     });
 
-    await t.test("startup recovery closes a legacy non-waiting room with no game ID", async () => {
+    await t.test("startup recovery aborts a legacy in-progress room and retains its game ID", async () => {
       const fixture = await makeRoom("impostor-classic");
+      const interruptedGameId = "interrupted-legacy-game";
       await setTransitionState(
         pool,
         fixture.roomId,
         "in_progress",
-        null,
+        interruptedGameId,
         "1",
       );
+      const now = new Date();
       const summary = await repository.prepareForRuntimeRecovery({
-        now: new Date(),
+        now,
         reconnectGracePeriodMs: 60_000,
       });
       assert.ok(summary.nonWaitingRoomsClosed > 0);
-      await assertState(fixture, {
-        game_status: "in_progress",
-        current_game_id: null,
+      const interruption = await pool.query<{
+        lifecycle_status: string;
+        game_status: string;
+        current_game_id: string | null;
+        version: number;
+        interruption_reason: string;
+        interrupted_at: Date;
+      }>(
+        `SELECT lifecycle_status, game_status, current_game_id,
+                version::int AS version,
+                interruption_reason, interrupted_at
+         FROM public.rooms WHERE id = $1`,
+        [fixture.roomId],
+      );
+      assert.deepEqual(interruption.rows[0], {
         lifecycle_status: "closed",
-        version: "2",
+        game_status: "aborted",
+        current_game_id: interruptedGameId,
+        version: 2,
+        interruption_reason: "runtime_shutdown",
+        interrupted_at: now,
       });
     });
   });
@@ -5549,17 +5567,28 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
         generation: string;
         deadline: Date | null;
         version: number;
+        game_status: string;
+        interruption_reason: string | null;
+        interrupted_at: Date | null;
       }>(
         `SELECT rp.player_id::text, rp.connection_status,
                 rp.disconnect_generation::text AS generation,
                 rp.reconnect_deadline_at AS deadline,
-                r.version::int AS version
+                r.version::int AS version,
+                r.game_status,
+                r.interruption_reason,
+                r.interrupted_at
          FROM public.rooms AS r
          JOIN public.room_players AS rp ON rp.room_id = r.id
          WHERE r.id = $1
          ORDER BY rp.player_id`,
         [fixture.roomId],
       );
+      assert.ok(state.rows.every((row) =>
+        row.game_status === "waiting"
+        && row.interruption_reason === null
+        && row.interrupted_at === null
+      ));
       const byPlayer = new Map(state.rows.map((row) => [row.player_id, row]));
       assert.equal(byPlayer.get(fixture.hostPlayerId)?.connection_status, "disconnected");
       assert.equal(byPlayer.get(fixture.hostPlayerId)?.generation, "1");
@@ -6070,6 +6099,10 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
       for (let index = 0; index < statuses.length; index += 1) {
         const fixture = await makeFixture(5 + index, statuses[index]);
         fixtures.push(fixture);
+        await pool.query(
+          "UPDATE public.rooms SET current_game_id = $2 WHERE id = $1",
+          [fixture.roomId, `diagnostic-game-${index + 1}`],
+        );
         await addActiveMember(
           pool,
           fixture.roomId,
@@ -6086,7 +6119,8 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
         new Set(summary.closedRooms.map(({ roomId }) => roomId)),
         new Set(fixtures.map(({ roomId }) => roomId)),
       );
-      const retrySummary = await recover(now);
+      const laterRecoveryNow = new Date(now.getTime() + 60_000);
+      const retrySummary = await recover(laterRecoveryNow);
       assert.equal(retrySummary.nonWaitingRoomsClosed, 0);
       assert.deepEqual(retrySummary.closedRooms, []);
       for (let index = 0; index < statuses.length; index += 1) {
@@ -6095,45 +6129,92 @@ test("PostgresRoomRepository discovers and removes due disconnected members", as
         const room = await pool.query<{
           lifecycle_status: string;
           game_status: string;
+          current_game_id: string | null;
+          interruption_reason: string | null;
+          interrupted_at: Date | null;
           host_player_id: string | null;
           version: number;
           updated_at: Date;
         }>(
           `SELECT lifecycle_status, game_status, host_player_id::text,
+                  current_game_id, interruption_reason, interrupted_at,
                   version::int, updated_at
            FROM public.rooms WHERE id = $1`,
           [fixture?.roomId],
         );
         assert.deepEqual(room.rows[0], {
           lifecycle_status: "closed",
-          game_status: statuses[index],
+          game_status: "aborted",
+          current_game_id: `diagnostic-game-${index + 1}`,
+          interruption_reason: "runtime_shutdown",
+          interrupted_at: now,
           host_player_id: null,
           version: 2,
           updated_at: now,
         });
         const members = await pool.query<{
+          player_id: string;
           membership_status: string;
           connection_status: string;
           hash_is_null: boolean;
           deadline: Date | null;
           removed_at: Date;
         }>(
-          `SELECT membership_status, connection_status,
+          `SELECT player_id::text, membership_status, connection_status,
                   reconnect_token_hash IS NULL AS hash_is_null,
                   reconnect_deadline_at AS deadline, removed_at
-           FROM public.room_players WHERE room_id = $1`,
+           FROM public.room_players WHERE room_id = $1
+           ORDER BY player_id`,
           [fixture?.roomId],
         );
         assert.equal(members.rowCount, 2);
         for (const member of members.rows) {
-          assert.deepEqual(member, {
-            membership_status: "removed",
-            connection_status: "disconnected",
-            hash_is_null: true,
-            deadline: null,
-            removed_at: now,
-          });
+          assert.equal(member.membership_status, "removed");
+          assert.equal(member.connection_status, "disconnected");
+          assert.equal(member.hash_is_null, true);
+          assert.equal(member.deadline, null);
+          assert.equal(member.removed_at.getTime(), now.getTime());
         }
+
+        const attemptedPlayerId =
+          `95000000-0000-4000-8000-${(5 + index).toString().padStart(12, "0")}`;
+        await assert.rejects(
+          repository.joinRoom(joinInput(fixture.roomCode, attemptedPlayerId)),
+          (error: unknown) =>
+            error instanceof RoomJoinError
+            && error.code === "ROOM_NOT_ACCEPTING_JOINS",
+        );
+
+        const roomAfterJoin = await pool.query(
+          `SELECT lifecycle_status, game_status, host_player_id::text,
+                  current_game_id, interruption_reason, interrupted_at,
+                  version::int, updated_at
+           FROM public.rooms WHERE id = $1`,
+          [fixture.roomId],
+        );
+        assert.deepEqual(roomAfterJoin.rows[0], room.rows[0]);
+        const membersAfterJoin = await pool.query<{
+          player_id: string;
+          membership_status: string;
+          connection_status: string;
+          hash_is_null: boolean;
+          deadline: Date | null;
+          removed_at: Date;
+        }>(
+          `SELECT player_id::text, membership_status, connection_status,
+                  reconnect_token_hash IS NULL AS hash_is_null,
+                  reconnect_deadline_at AS deadline, removed_at
+           FROM public.room_players WHERE room_id = $1
+           ORDER BY player_id`,
+          [fixture.roomId],
+        );
+        assert.deepEqual(membersAfterJoin.rows, members.rows);
+        assert.equal(
+          membersAfterJoin.rows.some(
+            (member) => member.player_id === attemptedPlayerId,
+          ),
+          false,
+        );
       }
     });
 

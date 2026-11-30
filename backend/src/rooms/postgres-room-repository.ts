@@ -979,6 +979,9 @@ export class PostgresRoomRepository {
         const roomUpdate = await client.query(
           `UPDATE public.rooms
            SET lifecycle_status = 'closed',
+               game_status = 'aborted',
+               interruption_reason = 'runtime_shutdown',
+               interrupted_at = $2,
                host_player_id = NULL,
                version = version + 1,
                updated_at = $2

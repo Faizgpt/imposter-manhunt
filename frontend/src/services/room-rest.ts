@@ -2,11 +2,11 @@ import { roomCodeSchema, roomSettingsSchema } from "@impostor/api";
 import type {
   ApiErrorCode,
   ConnectionStatus,
-  GameStatus,
   GetRoomResponse,
   Player,
   PlayerStatus,
   RestErrorResponse,
+  RoomGameStatus,
   RoomCode,
 } from "@impostor/api";
 import { getApiBaseUrl } from "./socket-client";
@@ -31,7 +31,8 @@ const GAME_STATUSES = [
   "starting",
   "in_progress",
   "finished",
-] satisfies GameStatus[];
+  "aborted",
+] satisfies RoomGameStatus[];
 
 const API_ERROR_CODES = [
   "ROOM_NOT_FOUND",
@@ -112,7 +113,7 @@ function isPublicRoom(value: unknown): value is GetRoomResponse {
     !settings.success ||
     typeof value.hostId !== "string" ||
     typeof value.gameStatus !== "string" ||
-    !GAME_STATUSES.includes(value.gameStatus as GameStatus) ||
+    !GAME_STATUSES.some((status) => status === value.gameStatus) ||
     typeof value.createdAt !== "string" ||
     !Array.isArray(value.players) ||
     !value.players.every(isPlayer)

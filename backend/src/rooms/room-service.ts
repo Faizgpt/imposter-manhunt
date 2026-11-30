@@ -21,6 +21,7 @@ import {
 import type {
   CreateRoomPayload,
   CreateRoomResponse,
+  GameStatus,
   GameSessionId,
   ImpostorGameMode,
   JoinRoomPayload,
@@ -54,7 +55,7 @@ interface RoomRecord {
   players: Map<PlayerId, StoredPlayer>;
   settings: PublicRoomSettings;
   manhuntBoundary?: ManhuntBoundary;
-  gameStatus: Room["gameStatus"];
+  gameStatus: GameStatus;
   currentGameId?: Room["currentGameId"];
   createdAt: string;
   persistenceFenced: boolean;
@@ -719,7 +720,7 @@ export class RoomService {
 
   reserveGameStatusTransition(
     roomCode: RoomCode,
-    expectedStatus: Room["gameStatus"],
+    expectedStatus: GameStatus,
     expectedGameId: GameSessionId | null,
     hostSocketId?: string,
   ): RoomGameStatusReservation {
