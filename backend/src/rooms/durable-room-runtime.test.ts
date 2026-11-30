@@ -2717,9 +2717,10 @@ test(
           gameId: "20000000-0000-4000-8000-000000000003" as GameSessionId,
         },
       ];
-      const interruptedRoomCodes: Array<{
+      const interruptedRoomFixtures: Array<{
         status: "starting" | "in_progress" | "finished";
         roomCode: RoomCode;
+        gameId: GameSessionId;
       }> = [];
       for (const scenario of interruptedRooms) {
         const created = await servicesA.commands.createRoom(
@@ -2727,9 +2728,10 @@ test(
           `${scenario.status}-host-socket`,
         );
         roomCodes.push(created.room.code);
-        interruptedRoomCodes.push({
+        interruptedRoomFixtures.push({
           status: scenario.status,
           roomCode: created.room.code,
+          gameId: scenario.gameId,
         });
         let transition = await servicesA.repository.transitionRoomGameStatus({
           roomCode: created.room.code,
@@ -2965,13 +2967,18 @@ test(
       );
       assert.equal(deletedEmptyRoom.rowCount, 0);
 
-      for (const scenario of interruptedRoomCodes) {
+      for (const scenario of interruptedRoomFixtures) {
         const state = await adminPool.query<{
           lifecycle_status: string;
           game_status: string;
+          interruption_reason: string | null;
+          interrupted_at: Date | null;
+          current_game_id: string | null;
           active_members: string;
         }>(
           `SELECT room.lifecycle_status, room.game_status,
+                  room.interruption_reason, room.interrupted_at,
+                  room.current_game_id::text,
                   (SELECT count(*)::text FROM public.room_players AS player
                    WHERE player.room_id = room.id
                      AND player.membership_status = 'active') AS active_members
@@ -2980,7 +2987,12 @@ test(
           [scenario.roomCode],
         );
         assert.equal(state.rows[0]?.lifecycle_status, "closed");
-        assert.equal(state.rows[0]?.game_status, scenario.status);
+        assert.equal(state.rows[0]?.game_status, "aborted");
+        assert.equal(state.rows[0]?.interruption_reason, "runtime_shutdown");
+        const interruptedAt = state.rows[0]?.interrupted_at;
+        assert.ok(interruptedAt instanceof Date);
+        assert.ok(Number.isFinite(interruptedAt.getTime()));
+        assert.equal(state.rows[0]?.current_game_id, scenario.gameId);
         assert.equal(state.rows[0]?.active_members, "0");
       }
     };
@@ -3146,7 +3158,7 @@ test(
     assert.equal(runtimeB.readiness, "closed");
 
     await t.test(
-      "PostgreSQL runtime recovery restores only eligible waiting-room state",
+      "PostgreSQL runtime recovery restores only waiting rooms and aborts interrupted games",
       {
         skip: !runtimeIntegrationDatabase || !runtimeIntegrationUser,
       },
