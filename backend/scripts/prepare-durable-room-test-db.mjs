@@ -24,6 +24,7 @@ const migrations = [
   "20261125211523_durable_room_reconnect_and_private_boundary.sql",
   "20261125211600_durable_room_game_status_transitions.sql",
   "20261126172000_durable_room_runtime_fencing.sql",
+  "20261126172100_add_aborted_room_game_status.sql",
 ];
 const pool = new Pool({
   host: "127.0.0.1",
