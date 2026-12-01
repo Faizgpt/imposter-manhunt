@@ -20,6 +20,7 @@ const localizedErrors: Record<string, TranslationKey> = {
   "The server returned an invalid room response.":
     "shared.error.invalidRoomResponse",
   "The server returned invalid JSON.": "shared.error.invalidJson",
+  "Room does not exist.": "join.notFound",
   "The server did not return a valid reconnect token.":
     "shared.error.reconnectToken",
   "The stored reconnect session is not valid JSON.":

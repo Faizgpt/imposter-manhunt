@@ -5,12 +5,16 @@ import type {
   JoinRoomResponse,
   ReconnectPayload,
 } from "@impostor/api";
+import {
+  clearStoredReconnectSessionIfMatches,
+  RECONNECT_SESSION_KEY,
+} from "./reconnect-session-storage";
 
 const CLIENT_SESSION_ID_KEY = "impostor.clientSessionId";
-const RECONNECT_SESSION_KEY = "impostor.reconnectSession";
 const PLAYER_NICKNAME_KEY = "impostor.playerNickname";
 
 let clientSessionIdPromise: Promise<string> | null = null;
+let reconnectSessionMutationQueue: Promise<void> = Promise.resolve();
 
 export async function getOrCreateClientSessionId(): Promise<string> {
   if (!clientSessionIdPromise) {
@@ -38,9 +42,11 @@ export async function storeReconnectSession(
     reconnectToken: response.reconnectToken,
   };
 
-  await SecureStore.setItemAsync(
-    RECONNECT_SESSION_KEY,
-    JSON.stringify(reconnectSession),
+  await runReconnectSessionMutation(() =>
+    SecureStore.setItemAsync(
+      RECONNECT_SESSION_KEY,
+      JSON.stringify(reconnectSession),
+    ),
   );
 }
 
@@ -65,7 +71,17 @@ export async function getReconnectSession(): Promise<ReconnectPayload | null> {
 }
 
 export async function clearReconnectSession(): Promise<void> {
-  await SecureStore.deleteItemAsync(RECONNECT_SESSION_KEY);
+  await runReconnectSessionMutation(() =>
+    SecureStore.deleteItemAsync(RECONNECT_SESSION_KEY),
+  );
+}
+
+export async function clearReconnectSessionIfMatches(
+  expected: ReconnectPayload,
+): Promise<boolean> {
+  return runReconnectSessionMutation(() =>
+    clearStoredReconnectSessionIfMatches(SecureStore, expected),
+  );
 }
 
 export async function getSavedNickname(): Promise<string | null> {
@@ -99,4 +115,15 @@ function isReconnectPayload(value: unknown): value is ReconnectPayload {
     typeof candidate.reconnectToken === "string" &&
     candidate.reconnectToken.length > 0
   );
+}
+
+function runReconnectSessionMutation<T>(
+  mutation: () => Promise<T>,
+): Promise<T> {
+  const result = reconnectSessionMutationQueue.then(mutation, mutation);
+  reconnectSessionMutationQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
 }

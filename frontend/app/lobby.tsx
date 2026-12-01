@@ -5,7 +5,7 @@ import {
   Text,
   View,
 } from "react-native";
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import {
   CONNECTION_EVENTS,
   ERROR_EVENTS,
@@ -14,6 +14,7 @@ import {
 import type {
   PlayerJoinedPayload,
   PlayerLeftPayload,
+  ReconnectPayload,
   Room,
   RoomUpdatePayload,
   ServerErrorPayload,
@@ -27,8 +28,20 @@ import {
   Screen,
   TopHudBar,
 } from "../src/components";
-import { getReconnectSession } from "../src/services/player-session";
-import { getPublicRoom } from "../src/services/room-rest";
+import {
+  clearReconnectSessionIfMatches,
+  getReconnectSession,
+} from "../src/services/player-session";
+import {
+  getPublicRoom,
+  isRoomUnavailableError,
+} from "../src/services/room-rest";
+import {
+  clearUnavailableRoomFromLookupError,
+  getLobbyRecoveryNotice,
+  navigateHomeFromRecoveryNotice,
+  resolveReconnectFailure,
+} from "../src/services/unavailable-room-session";
 import { emitWithAcknowledgement } from "../src/services/socket-requests";
 import { getSocketClient } from "../src/services/socket-client";
 import { useTranslation } from "../src/i18n/use-translation";
@@ -50,6 +63,16 @@ const PLAYER_COLORS = [
 
 export default function LobbyRoute() {
   const router = useRouter();
+  const { unavailable, reconnectError } = useLocalSearchParams<{
+    unavailable?: string;
+    reconnectError?: string;
+  }>();
+  const recoveryNotice = getLobbyRecoveryNotice({
+    unavailable,
+    reconnectError,
+  });
+  const unavailableGame = recoveryNotice === "unavailable";
+  const reconnectCredentialsFailed = recoveryNotice === "credentials";
   const t = useTranslation();
   const translationRef = useRef(t);
   translationRef.current = t;
@@ -71,6 +94,18 @@ export default function LobbyRoute() {
   const localizedLobbyError = localizeSharedError(lobbyError, t);
 
   useEffect(() => {
+    if (unavailableGame || reconnectCredentialsFailed) {
+      setRestoreError(
+        translationRef.current(
+          unavailableGame
+            ? "lobby.gameUnavailable"
+            : "shared.error.reconnectCredentialsInvalid",
+        ),
+      );
+      setIsRestoring(false);
+      return;
+    }
+
     if (room && playerId) {
       setIsRestoring(false);
       return;
@@ -79,9 +114,10 @@ export default function LobbyRoute() {
     let active = true;
     setIsRestoring(true);
     setRestoreError(null);
+    let reconnectSession: ReconnectPayload | null = null;
     const restoreSession = async () => {
       try {
-        const reconnectSession = await getReconnectSession();
+        reconnectSession = await getReconnectSession();
         if (!reconnectSession) {
           router.replace("/");
           return;
@@ -92,6 +128,29 @@ export default function LobbyRoute() {
           payload: reconnectSession,
         });
         if (!response.ok) {
+          const outcome = await resolveReconnectFailure(
+            reconnectSession,
+            response.error.code,
+            clearReconnectSessionIfMatches,
+          );
+          if (outcome === "cleared") {
+            if (active) {
+              setRestoreError(
+                translationRef.current("lobby.gameUnavailable"),
+              );
+            }
+            return;
+          }
+          if (outcome === "stale" || outcome === "superseded") {
+            return;
+          }
+          if (outcome === "invalid_credentials") {
+            router.replace({
+              pathname: "/lobby",
+              params: { reconnectError: "credentials" },
+            });
+            return;
+          }
           throw new Error(response.error.message);
         }
 
@@ -101,17 +160,39 @@ export default function LobbyRoute() {
         }
       } catch (error) {
         if (active) {
-          setRestoreError(
-            error instanceof Error
-              ? translationRef.current("lobby.restoreReason", {
-                  message:
-                    localizeSharedError(
-                      error.message,
-                      translationRef.current,
-                    ) ?? error.message,
-                })
-              : translationRef.current("lobby.restoreError"),
-          );
+          if (isRoomUnavailableError(error)) {
+            if (!reconnectSession) {
+              return;
+            }
+            try {
+              const outcome = await clearUnavailableRoomFromLookupError(
+                error,
+                reconnectSession,
+                clearReconnectSessionIfMatches,
+              );
+              if (outcome === "cleared") {
+                setRestoreError(
+                  translationRef.current("lobby.gameUnavailable"),
+                );
+              }
+            } catch {
+              setRestoreError(
+                translationRef.current("lobby.sessionCleanupError"),
+              );
+            }
+          } else {
+            setRestoreError(
+              error instanceof Error
+                ? translationRef.current("lobby.restoreReason", {
+                    message:
+                      localizeSharedError(
+                        error.message,
+                        translationRef.current,
+                      ) ?? error.message,
+                  })
+                : translationRef.current("lobby.restoreError"),
+            );
+          }
         }
       } finally {
         if (active) {
@@ -124,10 +205,22 @@ export default function LobbyRoute() {
     return () => {
       active = false;
     };
-  }, [playerId, room, router, setSession]);
+  }, [
+    playerId,
+    reconnectCredentialsFailed,
+    room,
+    router,
+    setSession,
+    unavailableGame,
+  ]);
 
   useEffect(() => {
-    if (!roomCode || !playerId) {
+    if (
+      unavailableGame ||
+      reconnectCredentialsFailed ||
+      !roomCode ||
+      !playerId
+    ) {
       return;
     }
 
@@ -181,8 +274,9 @@ export default function LobbyRoute() {
       setLobbyError(payload.message);
     };
     const reconnectMembership = async () => {
+      let reconnectSession: ReconnectPayload | null = null;
       try {
-        const reconnectSession = await getReconnectSession();
+        reconnectSession = await getReconnectSession();
         if (
           !reconnectSession ||
           reconnectSession.roomCode !== roomCode ||
@@ -198,6 +292,29 @@ export default function LobbyRoute() {
           payload: reconnectSession,
         });
         if (!response.ok) {
+          const outcome = await resolveReconnectFailure(
+            reconnectSession,
+            response.error.code,
+            clearReconnectSessionIfMatches,
+          );
+          if (outcome === "cleared") {
+            if (active) {
+              setRestoreError(
+                translationRef.current("lobby.gameUnavailable"),
+              );
+            }
+            return;
+          }
+          if (outcome === "stale" || outcome === "superseded") {
+            return;
+          }
+          if (outcome === "invalid_credentials") {
+            router.replace({
+              pathname: "/lobby",
+              params: { reconnectError: "credentials" },
+            });
+            return;
+          }
           throw new Error(response.error.message);
         }
 
@@ -208,11 +325,33 @@ export default function LobbyRoute() {
         }
       } catch (error) {
         if (active) {
-          setLobbyError(
-            error instanceof Error
-              ? error.message
-              : translationRef.current("lobby.connectionRestoreError"),
-          );
+          if (isRoomUnavailableError(error)) {
+            if (!reconnectSession) {
+              return;
+            }
+            try {
+              const outcome = await clearUnavailableRoomFromLookupError(
+                error,
+                reconnectSession,
+                clearReconnectSessionIfMatches,
+              );
+              if (outcome === "cleared") {
+                setRestoreError(
+                  translationRef.current("lobby.gameUnavailable"),
+                );
+              }
+            } catch {
+              setRestoreError(
+                translationRef.current("lobby.sessionCleanupError"),
+              );
+            }
+          } else {
+            setLobbyError(
+              error instanceof Error
+                ? error.message
+                : translationRef.current("lobby.connectionRestoreError"),
+            );
+          }
         }
       }
     };
@@ -244,7 +383,44 @@ export default function LobbyRoute() {
       socket.off(CONNECTION_EVENTS.DISCONNECT, onDisconnect);
       socket.off("connect", onConnect);
     };
-  }, [playerId, roomCode, setActivity, setLobbyError, setRoom]);
+  }, [
+    playerId,
+    reconnectCredentialsFailed,
+    roomCode,
+    setActivity,
+    setLobbyError,
+    setRoom,
+    unavailableGame,
+  ]);
+
+  if (unavailableGame || reconnectCredentialsFailed) {
+    return (
+      <Screen>
+        <View style={styles.statusScreen}>
+          <Text style={styles.statusTitle}>
+            {unavailableGame
+              ? t("lobby.unavailable")
+              : t("shared.error.reconnectCredentialsInvalid")}
+          </Text>
+          {unavailableGame && (
+            <Text style={styles.mutedText}>{t("lobby.gameUnavailable")}</Text>
+          )}
+          <PrimaryButton
+            title={t("lobby.backHome")}
+            variant="secondary"
+            onPress={() => {
+              const routeParam = unavailableGame
+                ? { unavailable: "1" }
+                : { reconnectError: "credentials" };
+              navigateHomeFromRecoveryNotice(() =>
+                router.replace({ pathname: "/", params: routeParam }),
+              );
+            }}
+          />
+        </View>
+      </Screen>
+    );
+  }
 
   if (isRestoring) {
     return (

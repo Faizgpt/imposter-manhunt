@@ -194,6 +194,10 @@ const en = {
   "join.backAccessibility": "Back to home",
   "lobby.restoring": "Restoring your room...",
   "lobby.unavailable": "Room unavailable",
+  "lobby.gameUnavailable":
+    "This game is no longer available. Return home to start or join another.",
+  "lobby.sessionCleanupError":
+    "Could not clear the saved room session. Please try again.",
   "lobby.noSession": "No active room session was found.",
   "lobby.backHome": "Back to home",
   "lobby.connection.connected": "Connected to the room",
@@ -860,6 +864,10 @@ const es: LocaleMessages = {
   "join.backAccessibility": "Volver al inicio",
   "lobby.restoring": "Restaurando tu sala...",
   "lobby.unavailable": "Sala no disponible",
+  "lobby.gameUnavailable":
+    "Esta partida ya no está disponible. Vuelve al inicio para crear o unirte a otra.",
+  "lobby.sessionCleanupError":
+    "No se pudo borrar la sesión de sala guardada. Inténtalo de nuevo.",
   "lobby.noSession": "No se encontró una sesión de sala activa.",
   "lobby.backHome": "Volver al inicio",
   "lobby.connection.connected": "Conectado a la sala",
@@ -1526,6 +1534,10 @@ const fr: LocaleMessages = {
   "join.backAccessibility": "Retour à l’accueil",
   "lobby.restoring": "Restauration de votre salle...",
   "lobby.unavailable": "Salle indisponible",
+  "lobby.gameUnavailable":
+    "Cette partie n’est plus disponible. Retournez à l’accueil pour en créer ou rejoindre une autre.",
+  "lobby.sessionCleanupError":
+    "Impossible d’effacer la session de salle enregistrée. Réessayez.",
   "lobby.noSession": "Aucune session de salle active trouvée.",
   "lobby.backHome": "Retour à l’accueil",
   "lobby.connection.connected": "Connecté à la salle",
@@ -2193,6 +2205,10 @@ const it: LocaleMessages = {
   "join.backAccessibility": "Torna alla home",
   "lobby.restoring": "Ripristino della stanza...",
   "lobby.unavailable": "Stanza non disponibile",
+  "lobby.gameUnavailable":
+    "Questa partita non è più disponibile. Torna alla home per crearne o unirti a un'altra.",
+  "lobby.sessionCleanupError":
+    "Impossibile cancellare la sessione della stanza salvata. Riprova.",
   "lobby.noSession": "Nessuna sessione di stanza attiva trovata.",
   "lobby.backHome": "Torna alla home",
   "lobby.connection.connected": "Connesso alla stanza",

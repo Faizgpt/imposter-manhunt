@@ -56,7 +56,8 @@ export async function getPublicRoom(
 
   if (!response.ok) {
     const restError = parseRestError(body);
-    throw new Error(
+    throw new RoomLookupError(
+      response.status,
       restError?.error.message ??
         (response.status === 404
           ? "Room does not exist."
@@ -69,6 +70,31 @@ export async function getPublicRoom(
   }
 
   return body;
+}
+
+export class RoomLookupError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "RoomLookupError";
+  }
+}
+
+export function isRoomUnavailableError(error: unknown): boolean {
+  return error instanceof RoomLookupError && error.status === 404;
+}
+
+export async function isPublicRoomUnavailable(
+  roomCode: RoomCode,
+): Promise<boolean> {
+  try {
+    await getPublicRoom(roomCode);
+    return false;
+  } catch (error) {
+    return isRoomUnavailableError(error);
+  }
 }
 
 async function readJsonBody(response: Response): Promise<unknown> {

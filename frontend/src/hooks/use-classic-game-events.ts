@@ -1,5 +1,9 @@
 import { useEffect, useRef } from "react";
-import { useRouter, useSegments } from "expo-router";
+import {
+  useLocalSearchParams,
+  useRouter,
+  useSegments,
+} from "expo-router";
 import {
   CONNECTION_EVENTS,
   ERROR_EVENTS,
@@ -20,6 +24,7 @@ import type {
   ImpostorRoleAssignmentPayload,
   PlayerJoinedPayload,
   PlayerLeftPayload,
+  ReconnectPayload,
   RoomUpdatePayload,
   ServerErrorPayload,
   VoteResultsPayload,
@@ -33,12 +38,23 @@ import type {
   CountdownPayload,
   ManhuntCountdownCancelledPayload,
 } from "@impostor/api";
-import { getReconnectSession } from "../services/player-session";
+import {
+  clearReconnectSessionIfMatches,
+  getReconnectSession,
+} from "../services/player-session";
 import {
   requestServerClock,
   ServerClockSynchronizer,
 } from "../services/server-clock-sync";
-import { getPublicRoom } from "../services/room-rest";
+import {
+  getPublicRoom,
+  isRoomUnavailableError,
+} from "../services/room-rest";
+import {
+  clearUnavailableRoomFromLookupError,
+  resolveReconnectFailure,
+} from "../services/unavailable-room-session";
+import { useTranslation } from "../i18n/use-translation";
 import { isNonHostImpostorRematchUpdate } from "../services/impostor-rematch";
 import { emitWithAcknowledgement } from "../services/socket-requests";
 import { getSocketClient } from "../services/socket-client";
@@ -71,10 +87,18 @@ const CLOCK_SYNC_ERROR =
 
 export function useClassicGameEvents(): void {
   const router = useRouter();
+  const t = useTranslation();
   const segments = useSegments();
+  const { unavailable, reconnectError } = useLocalSearchParams<{
+    unavailable?: string;
+    reconnectError?: string;
+  }>();
   const currentRoute = segments.join("/");
   const routeRef = useRef(currentRoute);
+  const fallbackRouteRef = useRef(false);
   routeRef.current = currentRoute;
+  fallbackRouteRef.current =
+    unavailable === "1" || reconnectError === "credentials";
 
   useEffect(() => {
     let socket: ReturnType<typeof getSocketClient>;
@@ -142,6 +166,9 @@ export function useClassicGameEvents(): void {
       session: ImpostorGameSession,
       phase: keyof typeof ROUTE_BY_PHASE,
     ) => {
+      if (fallbackRouteRef.current) {
+        return;
+      }
       const room = useRoomStore.getState().room;
       if (room && room.code !== session.roomCode) {
         return;
@@ -509,8 +536,15 @@ export function useClassicGameEvents(): void {
         return;
       }
       isRestoringMembership = true;
+      const showUnavailableGame = () => {
+        router.replace({
+          pathname: "/lobby",
+          params: { unavailable: "1" },
+        });
+      };
+      let reconnectSession: ReconnectPayload | null = null;
       try {
-        const reconnectSession = await getReconnectSession();
+        reconnectSession = await getReconnectSession();
         if (!reconnectSession || reconnectSession.roomCode !== roomCode) {
           throw new Error("The saved room session is no longer available.");
         }
@@ -524,6 +558,25 @@ export function useClassicGameEvents(): void {
           payload: reconnectSession,
         });
         if (!response.ok) {
+          const outcome = await resolveReconnectFailure(
+            reconnectSession,
+            response.error.code,
+            clearReconnectSessionIfMatches,
+          );
+          if (outcome === "cleared") {
+            showUnavailableGame();
+            return;
+          }
+          if (outcome === "stale" || outcome === "superseded") {
+            return;
+          }
+          if (outcome === "invalid_credentials") {
+            router.replace({
+              pathname: "/lobby",
+              params: { reconnectError: "credentials" },
+            });
+            return;
+          }
           throw new Error(response.error.message);
         }
 
@@ -572,7 +625,25 @@ export function useClassicGameEvents(): void {
           navigateForSession(session);
         }
       } catch (error) {
-        useClassicGameStore.getState().setError(
+        if (isRoomUnavailableError(error)) {
+          if (!reconnectSession) {
+            return;
+          }
+          try {
+            const outcome = await clearUnavailableRoomFromLookupError(
+              error,
+              reconnectSession,
+              clearReconnectSessionIfMatches,
+            );
+            if (outcome === "cleared") {
+              showUnavailableGame();
+            }
+          } catch {
+            setCurrentGameError(t("lobby.sessionCleanupError"));
+          }
+          return;
+        }
+        setCurrentGameError(
           error instanceof Error
             ? error.message
             : "Could not restore the game connection.",
@@ -685,6 +756,7 @@ export function useClassicGameEvents(): void {
     const session = getCurrentGameSession();
     if (
       !session ||
+      fallbackRouteRef.current ||
       !["index", "join", "lobby", "games", "imposter/settings"].includes(
         currentRoute,
       )
@@ -692,7 +764,7 @@ export function useClassicGameEvents(): void {
       return;
     }
     router.replace(ROUTE_BY_PHASE[session.state.phase]);
-  }, [currentRoute, router]);
+  }, [currentRoute, router, unavailable, reconnectError]);
 }
 
 function isImpostorGameSession(
