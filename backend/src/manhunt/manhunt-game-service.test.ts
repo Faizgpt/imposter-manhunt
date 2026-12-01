@@ -1938,7 +1938,7 @@ test("games with more than two players retain the configured hunter count", () =
   assert.equal(session.state.settings.hunterCount, 2);
 });
 
-test("countdown activation preserves the zone schedule while mission scheduling begins after release", () => {
+test("countdown activation starts the zone schedule while mission scheduling begins after release", () => {
   const runtime = new ManualRuntime();
   const harness = createHarness(3, runtime);
   harness.service.updateSettings(harness.roomCode, harness.hostSocket, {
@@ -1953,16 +1953,16 @@ test("countdown activation preserves the zone schedule while mission scheduling 
 
   runtime.advance(MANHUNT_COUNTDOWN_DURATION_SECONDS * 1_000);
   const activeSince = Date.parse(session.state.activeSince!);
-  const firstShrinkAt = Date.parse(session.state.nextShrinkAt!);
+  const shrinkEndsAt = Date.parse(session.state.zoneShrinkEndsAt!);
   assert.equal(session.state.phase, "active");
-  assert.equal(firstShrinkAt, activeSince + 600_000);
+  assert.equal(shrinkEndsAt, activeSince + 1_400_000);
   assert.equal(runtime.pendingTimerCount, 5);
   assert.equal(harness.missionAssignments.length, 0);
 
   harness.service.getResumeSnapshot(harness.roomCode, harness.playerIds[0]!);
   runtime.advance(5_000);
   assert.equal(runtime.pendingTimerCount, 5);
-  assert.equal(Date.parse(session.state.nextShrinkAt!), firstShrinkAt);
+  assert.equal(Date.parse(session.state.zoneShrinkEndsAt!), shrinkEndsAt);
 });
 
 test("partial Manhunt activation timer setup cancels earlier handles and emits no active state", async () => {
@@ -2159,7 +2159,7 @@ test("mission selection randomly assigns two Hiders and keeps assignments privat
   runtime.advance(1_000);
   assert.equal(session.state.phase, "active");
   assert.equal(harness.missionAssignments.length, 1);
-  const firstShrinkAt = Date.parse(session.state.nextShrinkAt!);
+  const shrinkEndsAt = Date.parse(session.state.zoneShrinkEndsAt!);
 
   runtime.advance(1_000);
   const selectedIds = harness.missionAssignments.map(
@@ -2173,7 +2173,7 @@ test("mission selection randomly assigns two Hiders and keeps assignments privat
     Date.parse(payload.deadlineAt) - Date.parse(payload.revealedAt) ===
       MANHUNT_MISSION_DEADLINE_SECONDS * 1_000,
   ));
-  assert.equal(Date.parse(session.state.nextShrinkAt!), firstShrinkAt);
+  assert.equal(Date.parse(session.state.zoneShrinkEndsAt!), shrinkEndsAt);
   assert.equal(runtime.pendingTimerCount, 5);
   assert.equal("teams" in session.state, false);
 
@@ -2694,9 +2694,9 @@ test("host removal cancels countdown and stale timers cannot activate a newer ga
   );
   assert.equal(activeUpdates.length, 1);
   const activeState = activeUpdates[0]!.state;
-  assert.ok("gameEndsAt" in activeState && "nextShrinkAt" in activeState);
+  assert.ok("gameEndsAt" in activeState && "zoneShrinkEndsAt" in activeState);
   assert.ok(activeState.gameEndsAt);
-  assert.ok(activeState.nextShrinkAt);
+  assert.ok(activeState.zoneShrinkEndsAt);
 });
 
 test("game cleanup cancels a pending Manhunt countdown timer", () => {
@@ -2768,49 +2768,48 @@ test("reveal cycle opens at 20 seconds for five seconds and repeats", () => {
 });
 
 
-test("Manhunt warns before two progressive safe-zone shrinks and respects the 65m floor", () => {
+test("Manhunt zone shrinks continuously with quadratic easing from activation", () => {
   const runtime = new ManualRuntime();
   const harness = createHarness(3, runtime);
   harness.service.updateSettings(harness.roomCode, harness.hostSocket, {
     ...validSettings,
-    boundary: { ...validSettings.boundary, radiusMeters: 100 },
-    gameDurationSeconds: 1_800,
+    boundary: { ...validSettings.boundary, radiusMeters: 500 },
+    gameDurationSeconds: 2_700,
   });
   const session = startActiveGame(harness);
   const activeSince = Date.parse(session.state.activeSince!);
+  const shrinkDurationMs = 35 * 60 * 1_000;
+
   assert.equal(JSON.stringify(harness.started.at(-1)).includes('"boundary"'), false);
   assert.equal(JSON.stringify(harness.states.at(-1)).includes('"boundary"'), false);
+  assert.equal(currentManhuntBoundary(harness).radiusMeters, 500);
+  assert.equal(
+    Date.parse(session.state.zoneShrinkEndsAt!),
+    activeSince + shrinkDurationMs,
+  );
 
-  runtime.advance((10 * 60 - 21) * 1_000);
-  let state = getManhuntState(harness, harness.playerIds[0]!);
-  assert.equal(state.shrinkWarningEndsAt, undefined);
+  runtime.advance(shrinkDurationMs / 2);
+  assert.equal(currentManhuntBoundary(harness).radiusMeters, 174);
 
-  runtime.advance(1_000);
-  state = getManhuntState(harness, harness.playerIds[0]!);
-  assert.equal(Date.parse(state.shrinkWarningEndsAt!), activeSince + 10 * 60 * 1_000);
+  const midpointRadii = harness.boundaryUpdates.flatMap((update) =>
+    update.boundary ? [update.boundary.radiusMeters] : [],
+  );
+  assert.ok(midpointRadii.every((radius) => radius >= 65));
+  assert.ok(midpointRadii.every((radius, index) =>
+    index === 0 || radius <= midpointRadii[index - 1]!,
+  ));
 
-  runtime.advance(20_000);
-  state = getManhuntState(harness, harness.playerIds[0]!);
-  assert.equal(state.zoneShrinkEndsAt !== undefined, true);
-
-  runtime.advance(60_000);
-  state = getManhuntState(harness, harness.playerIds[0]!);
-  assert.equal(currentManhuntBoundary(harness).radiusMeters, 85);
-  assert.equal(harness.boundaryUpdates.at(-1)?.boundary?.radiusMeters, 85);
-  assert.equal(Date.parse(state.nextShrinkAt!), activeSince + 20 * 60 * 1_000);
-
-  runtime.advance((9 * 60 - 20) * 1_000);
-  state = getManhuntState(harness, harness.playerIds[0]!);
-  assert.equal(Date.parse(state.shrinkWarningEndsAt!), activeSince + 20 * 60 * 1_000);
-
-  runtime.advance(20_000);
-  runtime.advance(60_000);
-  state = getManhuntState(harness, harness.playerIds[0]!);
+  runtime.advance(shrinkDurationMs / 2);
   assert.equal(currentManhuntBoundary(harness).radiusMeters, 65);
-  assert.ok(currentManhuntBoundary(harness).radiusMeters >= 65);
+  const updatesAtShrinkEnd = harness.boundaryUpdates.length;
+
+  runtime.advance(10 * 60 * 1_000);
+  assert.equal(harness.ended.length, 1);
+  assert.equal(harness.boundaryUpdates.length, updatesAtShrinkEnd);
+  assert.equal(harness.boundaryUpdates.at(-1)?.boundary?.radiusMeters, 65);
 });
 
-test("Manhunt schedules both shrink phases for every duration and the default", () => {
+test("Manhunt uses the same shrink-duration ratio for every supported duration and the default", () => {
   const scenarios = [
     { name: "30-minute", configuredDuration: 1_800, duration: 1_800 },
     { name: "45-minute", configuredDuration: 2_700, duration: 2_700 },
@@ -2827,10 +2826,7 @@ test("Manhunt schedules both shrink phases for every duration and the default", 
     harness.service.updateSettings(harness.roomCode, harness.hostSocket, settings);
     const session = startActiveGame(harness);
     const activeSince = Date.parse(session.state.activeSince!);
-    const firstShrinkSeconds = Math.floor(scenario.duration / 3);
-    const secondShrinkSeconds = Math.floor((scenario.duration * 2) / 3);
-    const firstShrinkAt = activeSince + firstShrinkSeconds * 1_000;
-    const secondShrinkAt = activeSince + secondShrinkSeconds * 1_000;
+    const shrinkDurationSeconds = Math.floor(scenario.duration * 35 / 45);
 
     assert.equal(
       session.state.settings.gameDurationSeconds,
@@ -2843,51 +2839,47 @@ test("Manhunt schedules both shrink phases for every duration and the default", 
       `${scenario.name} game deadline`,
     );
     assert.equal(
-      Date.parse(session.state.nextShrinkAt!),
-      firstShrinkAt,
-      `${scenario.name} first shrink deadline`,
+      Date.parse(session.state.zoneShrinkEndsAt!),
+      activeSince + shrinkDurationSeconds * 1_000,
+      `${scenario.name} shrink deadline`,
     );
+  }
+});
 
-    runtime.advance((firstShrinkSeconds - 20) * 1_000);
-    let state = getManhuntState(harness, harness.playerIds[0]!);
-    assert.equal(
-      Date.parse(state.shrinkWarningEndsAt!),
-      firstShrinkAt,
-      `${scenario.name} first warning deadline`,
-    );
-    runtime.advance(20_000);
-    state = getManhuntState(harness, harness.playerIds[0]!);
-    assert.equal(Date.parse(state.zoneShrinkEndsAt!), firstShrinkAt + 60_000);
-    assert.equal(state.zoneShrinkFromRadiusMeters, 500);
-    assert.equal(state.zoneShrinkToRadiusMeters, 425);
-    runtime.advance(60_000);
+test("Manhunt zone radius never falls below 65m for 100m and 1,000m boundaries", () => {
+  for (const initialRadiusMeters of [100, 1_000]) {
+    const runtime = new ManualRuntime();
+    const harness = createHarness(3, runtime);
+    harness.service.updateSettings(harness.roomCode, harness.hostSocket, {
+      ...validSettings,
+      boundary: {
+        ...validSettings.boundary,
+        radiusMeters: initialRadiusMeters,
+      },
+      gameDurationSeconds: 2_700,
+    });
+    startActiveGame(harness);
 
-    state = getManhuntState(harness, harness.playerIds[0]!);
-    assert.equal(currentManhuntBoundary(harness).radiusMeters, 425);
-    assert.equal(Date.parse(state.nextShrinkAt!), secondShrinkAt);
-    runtime.advance(
-      secondShrinkSeconds * 1_000 -
-        20_000 -
-        (firstShrinkSeconds * 1_000 + 60_000),
-    );
-    state = getManhuntState(harness, harness.playerIds[0]!);
-    assert.equal(
-      Date.parse(state.shrinkWarningEndsAt!),
-      secondShrinkAt,
-      `${scenario.name} second warning deadline`,
-    );
-    runtime.advance(20_000);
-    state = getManhuntState(harness, harness.playerIds[0]!);
-    assert.equal(Date.parse(state.zoneShrinkEndsAt!), secondShrinkAt + 60_000);
-    assert.equal(state.zoneShrinkFromRadiusMeters, 425);
-    assert.equal(state.zoneShrinkToRadiusMeters, 319);
-    runtime.advance(60_000);
+    if (initialRadiusMeters === 100) {
+      runtime.advance(35 * 60 * 1_000 - 2 * 60 * 1_000);
+      assert.equal(currentManhuntBoundary(harness).radiusMeters, 65);
+      const updatesAtFloor = harness.boundaryUpdates.length;
 
-    state = getManhuntState(harness, harness.playerIds[0]!);
-    assert.equal(currentManhuntBoundary(harness).radiusMeters, 319);
-    assert.equal(state.shrinkStage, 2);
-    assert.equal(state.nextShrinkAt, undefined);
-    assert.equal(state.shrinkWarningEndsAt, undefined);
+      runtime.advance(60_000);
+      assert.equal(harness.boundaryUpdates.length, updatesAtFloor);
+      runtime.advance(60_000);
+    } else {
+      runtime.advance(35 * 60 * 1_000);
+    }
+
+    const radii = harness.boundaryUpdates.flatMap((update) =>
+      update.boundary ? [update.boundary.radiusMeters] : [],
+    );
+    assert.ok(radii.every((radius) => radius >= 65));
+    assert.ok(radii.every((radius, index) =>
+      index === 0 || radius <= radii[index - 1]!,
+    ));
+    assert.equal(currentManhuntBoundary(harness).radiusMeters, 65);
   }
 });
 
@@ -3030,7 +3022,7 @@ test("Manhunt timeout excludes already-caught Hiders from the winner list", () =
   assert.equal(harness.runtime.pendingTimerCount, 0);
 });
 
-test("Manhunt game and zone timers are cancelled when hunters win during a shrink", () => {
+test("Manhunt zone updates are cancelled when hunters win and stale timers cannot emit", () => {
   const runtime = new ManualRuntime();
   const harness = createHarness(3, runtime);
   harness.service.updateSettings(harness.roomCode, harness.hostSocket, {
@@ -3041,9 +3033,8 @@ test("Manhunt game and zone timers are cancelled when hunters win during a shrin
   const hunter = harness.assignments.find((entry) => entry.team === "hunter")!;
   const runners = harness.assignments.filter((entry) => entry.team === "runner");
 
-  runtime.advance((10 * 60 - 20) * 1_000);
-  runtime.advance(20_000);
-  assert.ok(getManhuntState(harness, harness.playerIds[0]!).zoneShrinkEndsAt);
+  runtime.advance(5_000);
+  assert.ok(currentManhuntBoundary(harness).radiusMeters < 500);
 
   harness.service.recordLocation(
     harness.roomCode,
@@ -3077,6 +3068,11 @@ test("Manhunt game and zone timers are cancelled when hunters win during a shrin
     [hunter.playerId],
   );
   assert.equal(harness.runtime.pendingTimerCount, 0);
+
+  const updatesAfterEnd = harness.boundaryUpdates.length;
+  runtime.runCancelledCallbacks();
+  runtime.advance(5_000);
+  assert.equal(harness.boundaryUpdates.length, updatesAfterEnd);
 });
 
 test("catch requests accept exactly 1.5 metres and only mark caught after civilian acceptance", () => {

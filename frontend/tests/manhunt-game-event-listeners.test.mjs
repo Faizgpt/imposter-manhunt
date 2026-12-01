@@ -263,6 +263,39 @@ test("boundary updates populate the room store independently of game state", () 
   useRoomStore.getState().clearSession();
 });
 
+test("Hunter assignment keeps the boundary and accepts current-radius updates", () => {
+  const { socket, unsubscribe } = setupListeners();
+  startCountdown(socket);
+  const initialBoundary = {
+    center: { latitude: 0, longitude: 0 },
+    radiusMeters: 500,
+  };
+  useRoomStore.getState().setManhuntBoundary(roomCode, initialBoundary);
+
+  socket.emit(MANHUNT_EVENTS.TEAM_ASSIGNMENT, {
+    sessionId,
+    playerId,
+    team: "hunter",
+    freezeAvailable: false,
+  });
+  assert.equal(useManhuntGameStore.getState().ownTeam, "hunter");
+  assert.deepEqual(useRoomStore.getState().manhuntBoundary, initialBoundary);
+
+  const currentBoundary = {
+    center: initialBoundary.center,
+    radiusMeters: 390,
+  };
+  socket.emit(MANHUNT_EVENTS.BOUNDARY_UPDATE, {
+    roomCode,
+    boundary: currentBoundary,
+  });
+  assert.deepEqual(useRoomStore.getState().manhuntBoundary, currentBoundary);
+
+  unsubscribe();
+  useManhuntGameStore.getState().reset();
+  useRoomStore.getState().clearSession();
+});
+
 test("fake Socket.IO listener handles countdown before private team assignment", () => {
   const { socket, routes, synchronized, unsubscribe } = setupListeners();
   startCountdown(socket);

@@ -31,8 +31,7 @@ import {
   MANHUNT_MISSION_MIN_CIRCLE_SEPARATION_METERS,
   MANHUNT_MISSION_MIN_DISTANCE_METERS,
   MANHUNT_MISSION_REVEAL_DURATION_SECONDS,
-  MANHUNT_ZONE_WARNING_SECONDS,
-  MANHUNT_ZONE_SHRINK_DURATION_SECONDS,
+  MANHUNT_ZONE_SHRINK_DURATION_RATIO,
   MANHUNT_ZONE_MIN_RADIUS_METERS,
   DEFAULT_MANHUNT_GAME_DURATION_SECONDS,
   manhuntSettingsSchema,
@@ -243,6 +242,7 @@ interface ManhuntRecord {
     center: Coordinates;
     radiusMeters: number;
   };
+  initialBoundaryRadiusMeters: number;
   teams: Map<PlayerId, "hunter" | "runner">;
   readyPlayerIds: Set<PlayerId>;
   locations: Map<PlayerId, PrivateLocation>;
@@ -258,7 +258,6 @@ interface ManhuntRecord {
   countdownTimer?: GameTimer;
   revealTimer?: GameTimer;
   gameTimer?: GameTimer;
-  zoneWarningTimer?: GameTimer;
   zoneShrinkTimer?: GameTimer;
   revealActive: boolean;
   missionRound?: ManhuntMissionRound;
@@ -468,7 +467,7 @@ export class ManhuntGameService {
   ): ManhuntBoundary | undefined {
     const game = this.currentGames.get(roomCode);
     if (game) {
-      if (game.teams.get(playerId) !== "runner") {
+      if (!game.teams.has(playerId)) {
         return undefined;
       }
       return {
@@ -613,6 +612,7 @@ export class ManhuntGameService {
         center: { ...boundary.center },
         radiusMeters: boundary.radiusMeters,
       },
+      initialBoundaryRadiusMeters: boundary.radiusMeters,
       teams,
       locations: new Map(),
       lateGameLocationHistory: new Map(),
@@ -1895,7 +1895,6 @@ export class ManhuntGameService {
       game.countdownTimer?.cancel();
       game.revealTimer?.cancel();
       game.gameTimer?.cancel();
-      game.zoneWarningTimer?.cancel();
       game.zoneShrinkTimer?.cancel();
       this.clearLateGameExposure(game);
       this.clearMissionTimers(game);
@@ -2052,17 +2051,23 @@ export class ManhuntGameService {
 
     const durationSeconds = game.session.state.settings.gameDurationSeconds ?? DEFAULT_MANHUNT_GAME_DURATION_SECONDS;
     const gameEndsAt = new Date(now.getTime() + durationSeconds * 1_000).toISOString();
-    const firstShrinkSeconds = Math.floor(durationSeconds / 3);
+    const shrinkDurationMs = Math.floor(
+      durationSeconds * MANHUNT_ZONE_SHRINK_DURATION_RATIO,
+    ) * 1_000;
     game.session.state.gameEndsAt = gameEndsAt;
-    game.session.state.nextShrinkAt = new Date(now.getTime() + firstShrinkSeconds * 1_000).toISOString();
-    game.session.state.shrinkStage = 0;
+    game.session.state.zoneShrinkEndsAt = new Date(
+      now.getTime() + shrinkDurationMs,
+    ).toISOString();
+    delete game.session.state.nextShrinkAt;
+    delete game.session.state.shrinkWarningEndsAt;
+    delete game.session.state.shrinkStage;
     try {
       game.gameTimer = this.scheduleActiveGameTimer(
         game,
         durationSeconds * 1_000,
         () => this.endGame(game, "runner"),
       );
-      this.scheduleZoneWarning(roomCode, firstShrinkSeconds * 1_000);
+      this.scheduleZoneShrink(game, now.getTime(), shrinkDurationMs);
       this.scheduleNextReveal(roomCode);
       this.scheduleLateGameExposureTimeTrigger(game);
       this.scheduleMissionAssignments(
@@ -2871,103 +2876,69 @@ export class ManhuntGameService {
     assignment.lastQualifyingSampleAtMs = undefined;
   }
 
-  private scheduleZoneWarning(roomCode: RoomCode, delayMs: number): void {
-    const game = this.currentGames.get(roomCode);
-    if (!game || game.session.status !== "in_progress") return;
-    game.zoneWarningTimer?.cancel();
-    game.zoneWarningTimer = this.scheduleActiveGameTimer(game, Math.max(0, delayMs - MANHUNT_ZONE_WARNING_SECONDS * 1_000), () => {
-      const current = this.currentGames.get(roomCode);
-      if (!current || current !== game || current.session.status !== "in_progress") return;
-      const nextShrinkAt = current.session.state.nextShrinkAt;
-      if (!nextShrinkAt) return;
-      const warningAt = this.runtime.now();
-      current.session.state.shrinkWarningEndsAt = nextShrinkAt;
-      this.events.stateUpdated(roomCode, {
-        sessionId: current.session.id,
-        roomCode,
-        state: current.session.state,
-        updatedAt: warningAt.toISOString(),
-      });
-      current.zoneWarningTimer = this.scheduleActiveGameTimer(
-        current,
-        MANHUNT_ZONE_WARNING_SECONDS * 1_000,
-        () => this.beginZoneShrink(roomCode, current.session.id),
-      );
-    });
-  }
-
-  private beginZoneShrink(roomCode: RoomCode, sessionId: GameSessionId): void {
-    const game = this.currentGames.get(roomCode);
-    if (!game || game.session.id !== sessionId || game.session.status !== "in_progress") return;
-    const state = game.session.state;
-    const stage = state.shrinkStage ?? 0;
-    const fromRadius = game.boundary.radiusMeters;
-    const reduction = stage === 0 ? 0.15 : 0.25;
-    const toRadius = Math.max(MANHUNT_ZONE_MIN_RADIUS_METERS, Math.round(fromRadius * (1 - reduction)));
-    const startedAt = this.runtime.now().getTime();
-    const endsAt = startedAt + MANHUNT_ZONE_SHRINK_DURATION_SECONDS * 1_000;
-    state.zoneShrinkFromRadiusMeters = fromRadius;
-    state.zoneShrinkToRadiusMeters = toRadius;
-    state.zoneShrinkEndsAt = new Date(endsAt).toISOString();
-    state.shrinkStage = stage + 1;
-    delete state.shrinkWarningEndsAt;
-    const durationSeconds = state.settings.gameDurationSeconds ?? DEFAULT_MANHUNT_GAME_DURATION_SECONDS;
-    const nextStageSeconds = Math.floor((durationSeconds * (stage + 2)) / 3);
-    if (stage === 0) {
-      state.nextShrinkAt = new Date(Date.parse(state.activeSince!) + nextStageSeconds * 1_000).toISOString();
-    } else {
-      delete state.nextShrinkAt;
-    }
+  private scheduleZoneShrink(
+    game: ManhuntRecord,
+    startedAtMs: number,
+    shrinkDurationMs: number,
+  ): void {
     const updateRadius = () => {
-      const current = this.currentGames.get(roomCode);
-      if (!current || current !== game || current.session.id !== sessionId || current.session.status !== "in_progress") return;
-      const elapsed = Math.min(1, (this.runtime.now().getTime() - startedAt) / (MANHUNT_ZONE_SHRINK_DURATION_SECONDS * 1_000));
-      const radius = Math.round(fromRadius + (toRadius - fromRadius) * elapsed);
-      current.boundary.radiusMeters = Math.max(MANHUNT_ZONE_MIN_RADIUS_METERS, radius);
-      this.events.boundaryUpdated(roomCode, {
-        roomCode,
-        boundary: {
-          center: { ...current.boundary.center },
-          radiusMeters: current.boundary.radiusMeters,
-        },
-      });
-      this.pruneFreezeDecoys(current);
-      this.pruneLateGameExposureClueForBoundary(current);
-      this.events.stateUpdated(roomCode, {
-        sessionId,
-        roomCode,
-        state: current.session.state,
-        updatedAt: this.runtime.now().toISOString(),
-      });
-      if (elapsed < 1) {
-        current.zoneShrinkTimer = this.scheduleActiveGameTimer(
-          current,
-          1_000,
-          updateRadius,
-        );
-      } else {
-        delete current.session.state.zoneShrinkFromRadiusMeters;
-        delete current.session.state.zoneShrinkToRadiusMeters;
-        delete current.session.state.zoneShrinkEndsAt;
-        this.events.stateUpdated(roomCode, {
-          sessionId,
-          roomCode,
-          state: current.session.state,
-          updatedAt: this.runtime.now().toISOString(),
-        });
-        if (current.session.state.nextShrinkAt) {
-          const nextDelay = Date.parse(current.session.state.nextShrinkAt) - this.runtime.now().getTime();
-          this.scheduleZoneWarning(roomCode, Math.max(0, nextDelay));
-        }
+      const current = this.currentGames.get(game.roomCode);
+      if (
+        !current
+        || current !== game
+        || current.session.id !== game.session.id
+        || current.session.status !== "in_progress"
+      ) {
+        return;
       }
+
+      const elapsedMs = Math.min(
+        shrinkDurationMs,
+        Math.max(0, this.runtime.now().getTime() - startedAtMs),
+      );
+      const progress = elapsedMs / shrinkDurationMs;
+      const easedRadius =
+        MANHUNT_ZONE_MIN_RADIUS_METERS
+        + (current.initialBoundaryRadiusMeters - MANHUNT_ZONE_MIN_RADIUS_METERS)
+          * (1 - progress) ** 2;
+      const nextRadius = Math.max(
+        MANHUNT_ZONE_MIN_RADIUS_METERS,
+        Math.min(
+          current.boundary.radiusMeters,
+          Math.round(easedRadius),
+        ),
+      );
+
+      if (nextRadius !== current.boundary.radiusMeters) {
+        current.boundary.radiusMeters = nextRadius;
+        this.events.boundaryUpdated(game.roomCode, {
+          roomCode: game.roomCode,
+          boundary: {
+            center: { ...current.boundary.center },
+            radiusMeters: nextRadius,
+          },
+        });
+        this.pruneFreezeDecoys(current);
+        this.pruneLateGameExposureClueForBoundary(current);
+      }
+
+      if (elapsedMs >= shrinkDurationMs) {
+        current.zoneShrinkTimer = undefined;
+        return;
+      }
+
+      current.zoneShrinkTimer = this.scheduleActiveGameTimer(
+        current,
+        Math.min(1_000, shrinkDurationMs - elapsedMs),
+        updateRadius,
+      );
     };
-    this.events.stateUpdated(roomCode, {
-      sessionId,
-      roomCode,
-      state,
-      updatedAt: this.runtime.now().toISOString(),
-    });
-    updateRadius();
+
+    game.zoneShrinkTimer = this.scheduleActiveGameTimer(
+      game,
+      Math.min(1_000, shrinkDurationMs),
+      updateRadius,
+    );
   }
 
   private createCountdownPayload(game: ManhuntRecord): CountdownPayload {
@@ -3790,7 +3761,6 @@ export class ManhuntGameService {
       game.cycleTimer?.cancel();
       game.revealTimer?.cancel();
       game.gameTimer?.cancel();
-      game.zoneWarningTimer?.cancel();
       game.zoneShrinkTimer?.cancel();
       this.clearMissionTimers(game);
       this.clearFreezeRound(game, true);

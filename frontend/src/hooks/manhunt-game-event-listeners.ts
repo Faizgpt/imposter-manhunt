@@ -37,10 +37,7 @@ import { useClassicGameStore } from "../store/classic-game-store";
 import { useManhuntGameStore } from "../store/manhunt-game-store";
 import { useRoomStore } from "../store/room-store";
 import { useWordGameStore } from "../store/word-game-store";
-import {
-  clearBoundaryAfterCountdownCancellation,
-  clearBoundaryForHunterAssignment,
-} from "../utils/manhunt-boundary-state";
+import { clearBoundaryAfterCountdownCancellation } from "../utils/manhunt-boundary-state";
 import { getManhuntRoleRoute } from "../utils/manhunt-role-countdown";
 
 type ManhuntRoute =
@@ -204,25 +201,6 @@ export function registerManhuntGameEventListeners(
       (payload.team !== "hunter" && freezeAvailable)
     ) {
       return;
-    }
-    if (payload.team === "hunter") {
-      const roomStore = useRoomStore.getState();
-      const currentBoundary = {
-        roomCode: roomStore.manhuntBoundaryRoomCode,
-        boundary: roomStore.manhuntBoundary,
-      };
-      const clearedBoundary = clearBoundaryForHunterAssignment(
-        currentBoundary,
-        room.code,
-        playerId,
-        payload,
-      );
-      if (clearedBoundary !== currentBoundary) {
-        roomStore.setManhuntBoundary(
-          clearedBoundary.roomCode ?? room.code,
-          clearedBoundary.boundary,
-        );
-      }
     }
     game.setOwnTeam(
       payload.sessionId,

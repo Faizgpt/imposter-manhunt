@@ -3450,7 +3450,7 @@ test("socket timeout post-commit failures suspend Classic, Word, and Manhunt", a
   }
 });
 
-test("Manhunt boundaries are host-only in setup and Hider-only after team assignment", async (t) => {
+test("Manhunt boundaries are host-only in setup and shared with both teams after assignment", async (t) => {
   const { server, url } = await createTestServer(t);
   const clients: TestClient[] = [];
   const host = await connectClient(url, clients);
@@ -3625,9 +3625,16 @@ test("Manhunt boundaries are host-only in setup and Hider-only after team assign
     assert.equal(assignments[index]?.playerId, members[index]?.playerId);
     assert.deepEqual(roleBoundaries[index], {
       roomCode,
-      boundary:
-        assignments[index]?.team === "runner" ? updatedBoundary : null,
+      boundary: updatedBoundary,
     });
+    assert.deepEqual(Object.keys(roleBoundaries[index]!).sort(), [
+      "boundary",
+      "roomCode",
+    ]);
+    assert.deepEqual(
+      Object.keys(roleBoundaries[index]!.boundary!).sort(),
+      ["center", "radiusMeters"],
+    );
   }
 
   const currentGames = Reflect.get(
@@ -3640,37 +3647,42 @@ test("Manhunt boundaries are host-only in setup and Hider-only after team assign
         center: { latitude: number; longitude: number };
         radiusMeters: number;
       };
+      zoneShrinkTimer?: { cancel(): void };
     }
   >;
   const currentGame = currentGames.get(roomCode);
   assert.ok(currentGame);
-  currentGame.boundary.radiusMeters = 390;
-
   const serviceEvents = Reflect.get(server.manhuntGameService, "events") as {
     boundaryUpdated(
       eventRoomCode: RoomCode,
       payload: ManhuntBoundaryUpdatePayload,
     ): void;
   };
-  const shrinkBoundaryEvents = members.map(({ client }) =>
-    waitForEvent<ManhuntBoundaryUpdatePayload>(
-      client,
-      MANHUNT_EVENTS.BOUNDARY_UPDATE,
-    ),
-  );
-  serviceEvents.boundaryUpdated(roomCode, {
-    roomCode,
-    boundary: { ...updatedBoundary, radiusMeters: 390 },
-  });
-  const shrinkBoundaries = await Promise.all(shrinkBoundaryEvents);
-  for (let index = 0; index < members.length; index += 1) {
-    assert.deepEqual(shrinkBoundaries[index], {
+  for (const radiusMeters of [390, 375]) {
+    currentGame.boundary.radiusMeters = radiusMeters;
+    const shrinkBoundaryEvents = members.map(({ client }) =>
+      waitForEventWhere<ManhuntBoundaryUpdatePayload>(
+        client,
+        MANHUNT_EVENTS.BOUNDARY_UPDATE,
+        (payload) => payload.boundary?.radiusMeters === radiusMeters,
+      ),
+    );
+    serviceEvents.boundaryUpdated(roomCode, {
       roomCode,
-      boundary:
-        assignments[index]?.team === "runner"
-          ? { ...updatedBoundary, radiusMeters: 390 }
-          : null,
+      boundary: { ...updatedBoundary, radiusMeters },
     });
+    const shrinkBoundaries = await Promise.all(shrinkBoundaryEvents);
+    for (const event of shrinkBoundaries) {
+      assert.deepEqual(event, {
+        roomCode,
+        boundary: { ...updatedBoundary, radiusMeters },
+      });
+      assert.deepEqual(Object.keys(event).sort(), ["boundary", "roomCode"]);
+      assert.deepEqual(Object.keys(event.boundary!).sort(), [
+        "center",
+        "radiusMeters",
+      ]);
+    }
   }
 
   const publicResponse = await fetch(`${url}/rooms/${roomCode}`);
@@ -3709,8 +3721,9 @@ test("Manhunt boundaries are host-only in setup and Hider-only after team assign
 
   const reconnectMember = async (
     member: (typeof members)[number],
+    recipientGroup: typeof members = members,
   ): Promise<ManhuntBoundaryUpdatePayload> => {
-    const watcher = members.find(
+    const watcher = recipientGroup.find(
       (candidate) =>
         candidate.playerId !== member.playerId && candidate.client.connected,
     );
@@ -3755,11 +3768,11 @@ test("Manhunt boundaries are host-only in setup and Hider-only after team assign
 
   assert.deepEqual(await reconnectMember(hider), {
     roomCode,
-    boundary: { ...updatedBoundary, radiusMeters: 390 },
+    boundary: { ...updatedBoundary, radiusMeters: 375 },
   });
   assert.deepEqual(await reconnectMember(hunter), {
     roomCode,
-    boundary: null,
+    boundary: { ...updatedBoundary, radiusMeters: 375 },
   });
 
   const hostMember = members[0];
@@ -3806,6 +3819,96 @@ test("Manhunt boundaries are host-only in setup and Hider-only after team assign
     ),
     false,
   );
+
+  const activeMembers = [hostMember, remainingGuest];
+  const activeStartedEvents = activeMembers.map(({ client }) =>
+    waitForEvent<GameStartedPayload>(client, GAME_EVENTS.GAME_STARTED),
+  );
+  const activeAssignmentEvents = activeMembers.map(({ client }) =>
+    waitForEvent<ManhuntTeamAssignmentPayload>(
+      client,
+      MANHUNT_EVENTS.TEAM_ASSIGNMENT,
+    ),
+  );
+  const activeBoundaryEvents = activeMembers.map(({ client }) =>
+    waitForEvent<ManhuntBoundaryUpdatePayload>(
+      client,
+      MANHUNT_EVENTS.BOUNDARY_UPDATE,
+    ),
+  );
+  const activeStartResult = await emitWithAck<void>(
+    hostMember.client,
+    GAME_EVENTS.START_GAME,
+    { roomCode },
+  );
+  assert.equal(activeStartResult.ok, true);
+  const activeStarted = await Promise.all(activeStartedEvents);
+  const activeAssignments = await Promise.all(activeAssignmentEvents);
+  const assignedBoundaries = await Promise.all(activeBoundaryEvents);
+  const activeSessionId = activeStarted[0]!.session.id;
+  assert.equal(activeAssignments.length, 2);
+  for (const boundaryEvent of assignedBoundaries) {
+    assert.deepEqual(boundaryEvent, { roomCode, boundary: updatedBoundary });
+  }
+
+  const activeStateEvent = waitForEventWhere<GameStateUpdatePayload>(
+    hostMember.client,
+    GAME_EVENTS.STATE_UPDATE,
+    (payload) =>
+      payload.roomCode === roomCode &&
+      payload.sessionId === activeSessionId &&
+      "settings" in payload.state &&
+      payload.state.phase === "active",
+  );
+  const activateCountdown = Reflect.get(
+    server.manhuntGameService,
+    "activateCountdown",
+  );
+  if (typeof activateCountdown !== "function") {
+    throw new Error("Manhunt countdown activation method is unavailable.");
+  }
+  await activateCountdown.call(
+    server.manhuntGameService,
+    roomCode,
+    activeSessionId,
+  );
+  await activeStateEvent;
+
+  const activeGame = currentGames.get(roomCode);
+  assert.ok(activeGame);
+  if (!activeGame) return;
+
+  const activeShrinkEvents = activeMembers.map(({ client }) =>
+    waitForEventWhere<ManhuntBoundaryUpdatePayload>(
+      client,
+      MANHUNT_EVENTS.BOUNDARY_UPDATE,
+      (payload) =>
+        payload.boundary !== null &&
+        payload.boundary !== undefined &&
+        payload.boundary.radiusMeters < updatedBoundary.radiusMeters,
+    ),
+  );
+  const activeShrinkBoundaries = await Promise.all(activeShrinkEvents);
+  const currentRadiusMeters = activeGame.boundary.radiusMeters;
+  assert.ok(currentRadiusMeters < updatedBoundary.radiusMeters);
+  for (const event of activeShrinkBoundaries) {
+    assert.deepEqual(event, {
+      roomCode,
+      boundary: { ...updatedBoundary, radiusMeters: currentRadiusMeters },
+    });
+  }
+
+  activeGame.zoneShrinkTimer?.cancel();
+  activeGame.zoneShrinkTimer = undefined;
+
+  assert.deepEqual(await reconnectMember(hostMember, activeMembers), {
+    roomCode,
+    boundary: { ...updatedBoundary, radiusMeters: currentRadiusMeters },
+  });
+  assert.deepEqual(await reconnectMember(remainingGuest, activeMembers), {
+    roomCode,
+    boundary: { ...updatedBoundary, radiusMeters: currentRadiusMeters },
+  });
 
   await assertNoEventDuring(
     outsider,
